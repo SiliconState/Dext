@@ -1326,6 +1326,166 @@ fn tui_resume_picker_loads_selected_saved_session() {
     assert_no_crash_text(&pty.visible_text());
 }
 
+#[test]
+fn tui_resume_picker_loads_older_sessions_on_demand() {
+    let temp = TempDir::new("dext-tui-resume-pages").expect("temp dir");
+    let sandbox = temp.path().join("sandbox");
+    let dext_home = temp.path().join("dext-home");
+    let home = temp.path().join("home");
+    let sessions = temp.path().join("sessions");
+    for dir in [&sandbox, &dext_home, &home, &sessions] {
+        fs::create_dir_all(dir).expect("create directory");
+    }
+    let fixture = include_str!("fixtures/state/sessions/v1.jsonl");
+    for i in 0..64 {
+        fs::write(sessions.join(format!("page-{i:02}.jsonl")), fixture).expect("write first page");
+    }
+    fs::write(sessions.join("tail.jsonl"), fixture).expect("write second page");
+    let mut pty = Pty::open(TUI_COLS, TUI_ROWS).expect("open pty");
+    let mut child = spawn_dext_with_env(
+        &pty,
+        &sandbox,
+        &dext_home,
+        &home,
+        &[(
+            "DEXT_SESSIONS_DIR",
+            sessions.to_str().expect("utf8 test path"),
+        )],
+    )
+    .expect("spawn dext in pty");
+    assert_visible(
+        &mut pty,
+        &mut child,
+        "Type a request",
+        Duration::from_secs(5),
+    );
+    pty.write_all_retry(b"/resume\r").expect("open picker");
+    assert_visible(
+        &mut pty,
+        &mut child,
+        "Named · page-00",
+        Duration::from_secs(5),
+    );
+    pty.write_all_retry(b"\x1b[F").expect("select load more");
+    assert_visible(
+        &mut pty,
+        &mut child,
+        "▸ Load more sessions",
+        Duration::from_secs(3),
+    );
+    assert!(!pty.visible_text().contains("tail.jsonl"));
+    let before_page = pty.capture.len();
+    pty.write_all_retry(b"\r").expect("load second page");
+    assert_visible_since(
+        &mut pty,
+        &mut child,
+        before_page,
+        "tail.jsonl",
+        Duration::from_secs(3),
+    );
+    pty.write_all_retry(b"\r").expect("select older session");
+    assert_visible(
+        &mut pty,
+        &mut child,
+        "loaded 1 messages",
+        Duration::from_secs(5),
+    );
+    let before_reopen = pty.capture.len();
+    pty.write_all_retry(b"/resume\r").expect("reopen picker");
+    assert_visible_since(
+        &mut pty,
+        &mut child,
+        before_reopen,
+        "resume session",
+        Duration::from_secs(3),
+    );
+    pty.write_all_retry(b"\x1b[F")
+        .expect("select load more again");
+    assert_visible_since(
+        &mut pty,
+        &mut child,
+        before_reopen,
+        "Load more sessions",
+        Duration::from_secs(3),
+    );
+    let before_page = pty.capture.len();
+    pty.write_all_retry(b"\r").expect("load second page again");
+    assert_visible_since(
+        &mut pty,
+        &mut child,
+        before_page,
+        "tail.jsonl",
+        Duration::from_secs(3),
+    );
+    // The file can change after the picker has validated its header.
+    let tail = sessions.join("tail.jsonl");
+    fs::remove_file(&tail).expect("remove the selected file");
+    let fifo = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(tail.as_os_str()))
+        .expect("test FIFO path");
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    pty.write_all_retry(b"\r").expect("select replaced session");
+    assert_visible(
+        &mut pty,
+        &mut child,
+        "session path is not a regular file",
+        Duration::from_secs(3),
+    );
+    pty.write_all_retry(b"\x04").expect("quit");
+    assert!(
+        wait_for_exit(&mut child, Duration::from_secs(5), &mut pty)
+            .expect("exit")
+            .success()
+    );
+}
+
+#[test]
+fn tui_startup_does_not_wait_for_keyboard_capability_reply() {
+    let temp = TempDir::new("dext-tui-keyboard").expect("temp dir");
+    for (term, program, override_value, enhanced) in [
+        ("xterm-kitty", "kitty", "auto", 1),
+        ("tmux-256color", "kitty", "auto", 0),
+        ("tmux-256color", "kitty", "1", 1),
+        ("xterm-kitty", "kitty", "0", 0),
+    ] {
+        let mut pty = Pty::open(TUI_COLS, TUI_ROWS).expect("open pty");
+        let mut child = spawn_dext_with_env(
+            &pty,
+            temp.path(),
+            temp.path(),
+            temp.path(),
+            &[
+                ("TERM", term),
+                ("TERM_PROGRAM", program),
+                ("DEXT_KEYBOARD_ENHANCEMENT", override_value),
+            ],
+        )
+        .expect("spawn dext in pty");
+        assert_visible(
+            &mut pty,
+            &mut child,
+            "Type a request",
+            Duration::from_secs(5),
+        );
+        assert_eq!(count_bytes(&pty.capture, b"\x1b[?u"), 0);
+        assert_eq!(
+            count_bytes(&pty.capture, b"\x1b[>1u"),
+            enhanced,
+            "startup mode: {term}, override {override_value}"
+        );
+        pty.write_all_retry(b"\x04").expect("quit");
+        assert!(
+            wait_for_exit(&mut child, Duration::from_secs(5), &mut pty)
+                .expect("exit")
+                .success()
+        );
+        assert_eq!(
+            count_bytes(&pty.capture, b"\x1b[<1u"),
+            enhanced,
+            "shutdown mode: {term}, override {override_value}"
+        );
+    }
+}
+
 fn run_tui_smoke(cols: u16, rows: u16, exercise_help: bool) {
     let temp = TempDir::new("dext-tui-smoke").expect("temp dir");
     let sandbox = temp.path().join("sandbox");

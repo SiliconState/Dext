@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead as _, Read as _, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::{
@@ -375,29 +375,51 @@ pub(crate) fn project_latest_session_path(root: &Path) -> PathBuf {
 }
 
 pub(crate) fn latest_session_path(root: &Path) -> PathBuf {
-    let legacy = project_latest_session_path(root);
-    let mut newest: Option<(std::time::SystemTime, PathBuf)> = legacy
-        .metadata()
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .map(|modified| (modified, legacy.clone()));
-
-    if let Ok(entries) = std::fs::read_dir(latest_sessions_dir(root)) {
-        for entry in entries.filter_map(|e| e.ok()) {
-            let path = entry.path().join(format!("{LATEST_SESSION_NAME}.jsonl"));
-            let Some(modified) = path.metadata().ok().and_then(|m| m.modified().ok()) else {
-                continue;
-            };
-            if newest
-                .as_ref()
-                .is_none_or(|(current, _)| modified >= *current)
-            {
-                newest = Some((modified, path));
-            }
+    let dir = latest_sessions_dir(root);
+    let leaf = format!("{LATEST_SESSION_NAME}.jsonl");
+    let legacy = dir.join(&leaf);
+    let mut newest = session_file_modified(&legacy)
+        .flatten()
+        .map(|time| (time, legacy.clone()));
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path().join(&leaf);
+            consider_latest_session(&mut newest, &path, session_file_modified(&path).flatten());
         }
     }
 
     newest.map(|(_, path)| path).unwrap_or(legacy)
+}
+
+/// Outer `None` means the path is not a discoverable file; inner `None` means no timestamp.
+pub(crate) fn session_file_modified(path: &Path) -> Option<Option<std::time::SystemTime>> {
+    let meta = path.metadata().ok()?;
+    meta.is_file().then(|| meta.modified().ok())
+}
+
+pub(crate) fn consider_latest_session(
+    newest: &mut Option<(std::time::SystemTime, PathBuf)>,
+    path: &Path,
+    modified: Option<std::time::SystemTime>,
+) {
+    if let Some(time) = modified
+        && newest.as_ref().is_none_or(|(current, current_path)| {
+            if time != *current {
+                return time > *current;
+            }
+            // On ties, prefer a per-session autosave to the legacy project file.
+            match path
+                .components()
+                .count()
+                .cmp(&current_path.components().count())
+            {
+                std::cmp::Ordering::Equal => path < current_path.as_path(),
+                order => order.is_gt(),
+            }
+        })
+    {
+        *newest = Some((time, path.to_path_buf()));
+    }
 }
 
 pub(crate) fn session_latest_session_path(root: &Path, session_id: &str) -> PathBuf {
@@ -904,26 +926,72 @@ fn lock_cleanup_registry() -> &'static Mutex<Vec<(PathBuf, String)>> {
     REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
+const TUI_ACTIVE: u8 = 1;
+const TUI_KEYBOARD_ENHANCED: u8 = 2;
+const TUI_ALTERNATE_SCREEN: u8 = 4;
+static TUI_MODES: AtomicU8 = AtomicU8::new(0);
 
-pub(crate) fn set_tui_active(on: bool) {
-    TUI_ACTIVE.store(on, Ordering::SeqCst);
+pub(crate) fn mark_tui_active() {
+    TUI_MODES.fetch_or(TUI_ACTIVE, Ordering::SeqCst);
+}
+
+pub(crate) fn mark_tui_keyboard_enhanced() {
+    TUI_MODES.fetch_or(TUI_KEYBOARD_ENHANCED, Ordering::SeqCst);
+}
+
+pub(crate) fn mark_tui_alternate_screen() {
+    TUI_MODES.fetch_or(TUI_ALTERNATE_SCREEN, Ordering::SeqCst);
+}
+
+pub(crate) fn leave_tui_alternate_screen() {
+    if TUI_MODES.fetch_and(!TUI_ALTERNATE_SCREEN, Ordering::SeqCst) & TUI_ALTERNATE_SCREEN != 0 {
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::terminal::LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
+    }
+}
+
+fn restore_tui_output(mut out: impl Write, modes: u8) {
+    if modes & TUI_ALTERNATE_SCREEN != 0 {
+        let _ = crossterm::execute!(out, crossterm::terminal::LeaveAlternateScreen);
+    }
+    // The keyboard protocol has separate stacks for the main and alternate screens.
+    if modes & TUI_KEYBOARD_ENHANCED != 0 {
+        let _ = crossterm::execute!(out, crossterm::event::PopKeyboardEnhancementFlags);
+    }
+    let _ = crossterm::execute!(
+        out,
+        crossterm::event::DisableBracketedPaste,
+        crossterm::cursor::SetCursorStyle::DefaultUserShape,
+        crossterm::cursor::Show,
+        crossterm::cursor::MoveToColumn(0)
+    );
+    let _ = writeln!(out);
+    let _ = out.flush();
 }
 
 pub(crate) fn restore_terminal_if_tui() {
-    if TUI_ACTIVE.swap(false, Ordering::SeqCst) {
+    let modes = TUI_MODES.swap(0, Ordering::SeqCst);
+    if modes & TUI_ACTIVE != 0 {
         let _ = crossterm::terminal::disable_raw_mode();
-        let mut out = std::io::stdout();
-        let _ = crossterm::execute!(
-            out,
-            crossterm::event::DisableBracketedPaste,
-            crossterm::cursor::SetCursorStyle::DefaultUserShape,
-            crossterm::cursor::Show,
-            crossterm::cursor::MoveToColumn(0)
-        );
-        let _ = writeln!(out);
-        let _ = out.flush();
+        restore_tui_output(std::io::stdout(), modes);
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn terminal_cleanup_leaves_alternate_screen_before_popping_main_keyboard_mode() {
+    let mut output = Vec::new();
+    restore_tui_output(
+        &mut output,
+        TUI_ACTIVE | TUI_ALTERNATE_SCREEN | TUI_KEYBOARD_ENHANCED,
+    );
+    assert!(output.starts_with(b"\x1b[?1049l\x1b[<1u"));
+    output.clear();
+    restore_tui_output(&mut output, TUI_ACTIVE);
+    assert!(!output.windows(5).any(|bytes| bytes == b"\x1b[<1u"));
 }
 
 fn remove_lock_file_and_empty_parent(path: &Path) -> bool {
@@ -1227,6 +1295,26 @@ pub(crate) fn render_limited_lines(
 }
 
 pub(crate) const SESSION_HEADER_MAX_BYTES: usize = 256 * 1024;
+
+pub(crate) fn open_session_file(path: &Path) -> Result<std::fs::File> {
+    let opening = || format!("opening session {}", path.display());
+    if !path.metadata().with_context(opening)?.is_file() {
+        anyhow::bail!("session path is not a regular file: {}", path.display());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // A candidate may have been replaced by a FIFO since discovery.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).with_context(opening)?;
+    if !file.metadata().with_context(opening)?.is_file() {
+        anyhow::bail!("session path is not a regular file: {}", path.display());
+    }
+    Ok(file)
+}
 
 pub(crate) fn read_session_header_line<R: io::BufRead>(
     reader: &mut R,

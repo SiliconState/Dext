@@ -10855,6 +10855,66 @@ async fn background_compaction_rejected_load_does_not_retire_live_job() -> Resul
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn resume_locked_cross_project_session_keeps_current_workspace_and_job() -> Result<()> {
+    let _guard = env_lock();
+    let root = temp_test_dir("resume-locked-project").canonicalize()?;
+    let _cleanup = RemoveDirOnDrop(root.clone());
+    let state = root.join("state");
+    let prior = root.join("prior");
+    let target = root.join("target");
+    for dir in [&state, &prior, &target] {
+        std::fs::create_dir(dir)?;
+    }
+    let _state_env = PackEnvGuard::new(&state);
+    let mut current = test_agent(&prior);
+    current.state_lock = Some(Arc::new(SessionStateLock::acquire(
+        &prior,
+        &current.session_id,
+    )?));
+    background_test_history(&mut current);
+    let _summary = background_test_candidate(&mut current);
+    let current_id = current.session_id.clone();
+    let current_path = current.latest_session_path.clone();
+    let current_lock = current.state_lock.as_ref().unwrap().path.clone();
+    let history = serde_json::to_value(&current.history)?;
+    let epochs = (
+        current.background.history_epoch,
+        current.background.config_epoch,
+    );
+
+    let saved = test_agent(&target);
+    let lock = SessionStateLock::acquire(&target, &saved.session_id)?;
+    let source = saved.save_latest_session()?;
+    let error = current.load_session_from_path(&source).unwrap_err();
+    assert!(format!("{error:#}").contains("already open"));
+    assert_eq!(current.sandbox_root, prior);
+    assert_eq!(current.session_id, current_id);
+    assert_eq!(current.latest_session_path, current_path);
+    assert_eq!(current.state_lock.as_ref().unwrap().path, current_lock);
+    assert!(current_lock.exists());
+    assert!(!session_state_lock_path(&target, &current_id).exists());
+    assert_eq!(serde_json::to_value(&current.history)?, history);
+    assert!(current.background.job.is_some());
+    assert_eq!(
+        (
+            current.background.history_epoch,
+            current.background.config_epoch
+        ),
+        epochs
+    );
+    assert_eq!(current.session_usage.input, 0);
+
+    drop(lock);
+    current.load_session_from_path(&source)?;
+    assert_eq!(current.sandbox_root, target);
+    assert_eq!(current.session_id, saved.session_id);
+    assert_eq!(current.latest_session_path, source);
+    assert!(!current_lock.exists());
+    assert_eq!(read_session_jsonl(&current_path)?.0.usage.input, 11);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 #[allow(clippy::await_holding_lock)]
 async fn background_compaction_reload_current_preserves_retired_usage() -> Result<()> {
     let _guard = env_lock();

@@ -2,11 +2,11 @@ use anyhow::Result;
 use crossterm::event::{
     self as cterm_event, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, KeyboardEnhancementFlags, MouseEvent, MouseEventKind,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     BeginSynchronizedUpdate, Clear as CrosstermClear, ClearType as CrosstermClearType,
-    EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen, enable_raw_mode,
+    EndSynchronizedUpdate, EnterAlternateScreen, enable_raw_mode,
 };
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -390,7 +390,7 @@ enum ToTui {
     },
     ResumeChoices {
         request_id: u64,
-        result: std::result::Result<Vec<ResumeChoice>, String>,
+        result: std::result::Result<ResumePage, String>,
     },
 }
 
@@ -407,7 +407,8 @@ enum FromTui {
         epoch: u64,
         summary: Option<String>,
     },
-    ResumeChoices(u64),
+    ResumeChoices(u64, Arc<std::sync::atomic::AtomicBool>),
+    ResumeMore(u64, ResumeDiscovery, Arc<std::sync::atomic::AtomicBool>),
     ResumeSelected(PathBuf),
     Quit,
 }
@@ -542,10 +543,36 @@ struct ResumeChoice {
     path: PathBuf,
 }
 
+struct ResumeRequest(Arc<std::sync::atomic::AtomicBool>);
+
+impl Default for ResumeRequest {
+    fn default() -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    }
+}
+
+impl Drop for ResumeRequest {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+struct ResumePage {
+    choices: Vec<ResumeChoice>,
+    remaining: Option<ResumeDiscovery>,
+}
+
 struct ResumePicker {
     choices: Vec<ResumeChoice>,
     selected: usize,
     scroll: usize,
+    remaining: Option<ResumeDiscovery>,
+}
+
+impl ResumePicker {
+    fn row_count(&self, loading: bool) -> usize {
+        self.choices.len() + usize::from(self.remaining.is_some() || loading)
+    }
 }
 
 struct PathChoice {
@@ -1876,7 +1903,7 @@ struct TuiState {
     last_expandable: Option<ExpandableBlock>,
     show_help: bool,
     help_scroll: usize,
-    resume_picker_requested: bool,
+    resume_request: Option<ResumeRequest>,
     resume_loading: bool,
     resume_request_id: u64,
     resume_picker: Option<ResumePicker>,
@@ -1944,6 +1971,19 @@ struct TodoItem {
 }
 
 impl TuiState {
+    fn start_resume_request(&mut self) -> (u64, Arc<std::sync::atomic::AtomicBool>) {
+        self.resume_request_id = self.resume_request_id.wrapping_add(1);
+        let request = ResumeRequest::default();
+        let cancelled = Arc::clone(&request.0);
+        self.resume_request = Some(request);
+        (self.resume_request_id, cancelled)
+    }
+
+    fn close_resume_picker(&mut self) {
+        self.resume_request = None;
+        self.resume_picker = None;
+    }
+
     fn new(
         model: String,
         context_window_tokens: u64,
@@ -2023,7 +2063,7 @@ impl TuiState {
             last_expandable: None,
             show_help: false,
             help_scroll: 0,
-            resume_picker_requested: false,
+            resume_request: None,
             resume_loading: false,
             resume_request_id: 0,
             resume_picker: None,
@@ -4066,6 +4106,7 @@ impl TuiState {
             }
             AgentEvent::LoginInputMode { provider } => {
                 self.path_picker = None;
+                self.close_resume_picker();
                 self.clear_login_input();
                 clear_secret_string(&mut self.input);
                 self.cursor = 0;
@@ -10025,8 +10066,7 @@ fn queue_permission_request(
     let audit_label = permission_audit_label(&name, &input);
     state.show_help = false;
     state.show_todos = false;
-    state.resume_picker_requested = false;
-    state.resume_picker = None;
+    state.close_resume_picker();
     state.path_picker = None;
     state.status = "thinking".to_string();
     if let Some(previous) = state.pending_perm.take() {
@@ -10060,8 +10100,7 @@ fn queue_local_auth_secret_request(
     clear_secret_string(&mut state.local_auth_input);
     state.show_help = false;
     state.show_todos = false;
-    state.resume_picker_requested = false;
-    state.resume_picker = None;
+    state.close_resume_picker();
     state.path_picker = None;
     if let Some(pending) = previous {
         let _ = pending.responder.send(LocalAuthSecret::Canceled);
@@ -10076,91 +10115,146 @@ fn queue_local_auth_secret_request(
     });
 }
 
-fn resume_choices(
-    root: &Path,
-    expected_seat: Option<&str>,
-) -> std::result::Result<Vec<ResumeChoice>, String> {
-    use crate::session::{
-        latest_session_path, list_session_records_for_root, named_sessions_dir_for_root,
-    };
-    let mut choices = Vec::new();
-    let mut seen = HashSet::new();
-    let expected_project_key = expected_seat.map(|_| crate::session::project_key(root));
-    let mut add = |label: String, path: PathBuf| {
-        if !path.is_file() || !seen.insert(path.clone()) {
-            return;
+const RESUME_PAGE_CANDIDATES: usize = 64;
+
+struct ResumeDiscovery {
+    candidates: std::vec::IntoIter<(String, PathBuf)>,
+    seat: Option<String>,
+    project_key: Option<String>,
+}
+
+impl ResumeDiscovery {
+    fn start(
+        root: &Path,
+        seat: Option<String>,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Self, String> {
+        use crate::session::{consider_latest_session, latest_sessions_dir, session_file_modified};
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("session lookup cancelled".into());
         }
-        let header = std::fs::File::open(&path)
-            .ok()
-            .and_then(|file| {
-                let mut reader = io::BufReader::new(file);
-                crate::session::read_session_header_line(&mut reader, &path).ok()
-            })
-            .and_then(|line| crate::session::parse_session_header(line.trim_end()).ok());
-        let Some(header) = header else {
-            return;
+        let dir = latest_sessions_dir(root);
+        let leaf = format!("{}.jsonl", crate::LATEST_SESSION_NAME);
+        let mut autosaved = Vec::new();
+        let mut named = Vec::new();
+        let legacy = dir.join(&leaf);
+        let mut latest = None;
+        if seat.is_none() {
+            consider_latest_session(
+                &mut latest,
+                &legacy,
+                session_file_modified(&legacy).flatten(),
+            );
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("reading {}: {error}", dir.display())),
         };
-        if let Some(expected) = expected_seat {
-            if header.seat.as_ref().is_some_and(|seat| seat.id != expected) {
-                return;
+        for entry in entries.into_iter().flatten().flatten() {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("session lookup cancelled".into());
             }
-            if let Some(saved_root) = header.sandbox.as_deref() {
-                let Ok(saved_root) = std::fs::canonicalize(saved_root) else {
-                    return;
-                };
-                if expected_project_key.as_deref()
-                    != Some(crate::session::project_key(&saved_root).as_str())
-                {
-                    return;
+            let path = entry.path();
+            // Known ordinary files cannot contain an autosave. Follow symlinked
+            // directories as before, and keep the probe if file_type is unavailable.
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                let autosave = path.join(&leaf);
+                if let Some(modified) = session_file_modified(&autosave) {
+                    if seat.is_none() {
+                        consider_latest_session(&mut latest, &autosave, modified);
+                    }
+                    autosaved.push((modified, entry.file_name(), autosave));
                 }
-            } else if header.seat.is_some() {
-                return;
+            }
+            if path.extension().is_some_and(|ext| ext == "jsonl")
+                && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
+                && name != crate::LATEST_SESSION_NAME
+            {
+                named.push((name.to_string(), path));
             }
         }
-        let started = crate::session_started_at_utc(header.session_id.as_deref(), &path)
-            .unwrap_or_else(|| "unknown".to_string());
-        choices.push(ResumeChoice {
-            label,
-            started,
-            path,
-        });
-    };
-    let latest = if let Some(seat) = expected_seat {
-        crate::seats::latest_session_path(root, seat).ok()
-    } else {
-        Some(latest_session_path(root))
-    };
-    if let Some(latest) = latest {
-        add("Latest".to_string(), latest);
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("session lookup cancelled".into());
+        }
+        named.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        autosaved.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let latest = if let Some(id) = seat.as_deref() {
+            crate::seats::latest_session_path(root, id).ok()
+        } else if let Some((_, path)) = latest {
+            Some(path)
+        } else {
+            legacy.is_file().then_some(legacy)
+        };
+        let mut candidates = Vec::with_capacity(1 + autosaved.len() + named.len());
+        if let Some(path) = &latest {
+            candidates.push(("Latest".to_string(), path.clone()));
+        }
+        // Keep named sessions within reach even when the autosave archive is large.
+        candidates.extend(
+            named
+                .into_iter()
+                .filter(|(_, path)| Some(path) != latest.as_ref())
+                .map(|(name, path)| (format!("Named · {name}"), path)),
+        );
+        candidates.extend(
+            autosaved
+                .into_iter()
+                .filter(|(_, _, path)| Some(path) != latest.as_ref())
+                .map(|(_, name, path)| (format!("Autosaved · {}", name.to_string_lossy()), path)),
+        );
+        let project_key = seat.as_ref().map(|_| crate::session::project_key(root));
+        Ok(Self {
+            candidates: candidates.into_iter(),
+            seat,
+            project_key,
+        })
     }
-    let sessions_root = named_sessions_dir_for_root(root);
-    if let Ok(entries) = std::fs::read_dir(&sessions_root) {
-        let mut autosaved = entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| {
-                (
-                    entry.file_name().to_string_lossy().to_string(),
-                    entry
-                        .path()
-                        .join(format!("{}.jsonl", crate::LATEST_SESSION_NAME)),
-                )
-            })
-            .filter(|(_, path)| path.is_file())
-            .map(|(name, path)| {
-                let modified = path.metadata().ok().and_then(|meta| meta.modified().ok());
-                (name, path, modified)
-            })
-            .collect::<Vec<_>>();
-        autosaved.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-        for (name, path, _) in autosaved {
-            add(format!("Autosaved · {name}"), path);
+
+    fn next_page(mut self, cancelled: &std::sync::atomic::AtomicBool) -> ResumePage {
+        let mut projects = HashMap::new();
+        let mut choices = Vec::new();
+        for (label, path) in self.candidates.by_ref().take(RESUME_PAGE_CANDIDATES) {
+            if cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            let header = (|| {
+                let mut reader = io::BufReader::new(crate::session::open_session_file(&path).ok()?);
+                let line = crate::session::read_session_header_line(&mut reader, &path).ok()?;
+                crate::session::parse_session_header(line.trim_end()).ok()
+            })();
+            let Some(header) = header else { continue };
+            if let Some(expected) = self.seat.as_deref() {
+                if header.seat.as_ref().is_some_and(|seat| seat.id != expected) {
+                    continue;
+                }
+                if let Some(saved_root) = header.sandbox.as_deref() {
+                    let Ok(saved_root) = std::fs::canonicalize(saved_root) else {
+                        continue;
+                    };
+                    let key = projects
+                        .entry(saved_root)
+                        .or_insert_with_key(|root| crate::session::project_key(root));
+                    if self.project_key.as_ref() != Some(key) {
+                        continue;
+                    }
+                } else if header.seat.is_some() {
+                    continue;
+                }
+            }
+            let started = crate::session_started_at_utc(header.session_id.as_deref(), &path)
+                .unwrap_or_else(|| "unknown".to_string());
+            choices.push(ResumeChoice {
+                label,
+                started,
+                path,
+            });
+        }
+        ResumePage {
+            choices,
+            remaining: (self.candidates.len() != 0).then_some(self),
         }
     }
-    let records = list_session_records_for_root(root).map_err(|error| format!("{error:#}"))?;
-    for record in records {
-        add(format!("Named · {}", record.name), record.path);
-    }
-    Ok(choices)
 }
 
 fn render_path_picker(frame: &mut ratatui::Frame, state: &mut TuiState, area: Rect) {
@@ -10270,7 +10364,8 @@ fn render_resume_picker(frame: &mut ratatui::Frame, state: &mut TuiState, area: 
     let Some(picker) = state.resume_picker.as_mut() else {
         return;
     };
-    if picker.choices.is_empty() {
+    let count = picker.row_count(state.resume_request.is_some());
+    if count == 0 {
         return;
     }
     let rect = centered_rect(area, 76, area.height.min(10));
@@ -10278,16 +10373,14 @@ fn render_resume_picker(frame: &mut ratatui::Frame, state: &mut TuiState, area: 
     if visible == 0 {
         return;
     }
-    let selected = picker.selected.min(picker.choices.len().saturating_sub(1));
+    let selected = picker.selected.min(count - 1);
     picker.selected = selected;
     if selected < picker.scroll {
         picker.scroll = selected;
     } else if selected >= picker.scroll.saturating_add(visible) {
         picker.scroll = selected + 1 - visible;
     }
-    picker.scroll = picker
-        .scroll
-        .min(picker.choices.len().saturating_sub(visible));
+    picker.scroll = picker.scroll.min(count.saturating_sub(visible));
     let width = rect.width.saturating_sub(4) as usize;
     let mut rows = Vec::new();
     for (index, choice) in picker
@@ -10328,10 +10421,33 @@ fn render_resume_picker(frame: &mut ratatui::Frame, state: &mut TuiState, area: 
             style,
         )));
     }
+    if count > picker.choices.len() && rows.len() < visible {
+        let text = if state.resume_request.is_some() {
+            "Loading more sessions…"
+        } else {
+            "Load more sessions…"
+        };
+        let text = clamp_chars(text, width);
+        let style = if selected == picker.choices.len() {
+            Style::default().fg(Color::Black).bg(Color::Cyan)
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        rows.push(Line::from(Span::styled(
+            format!(
+                "{} {text}",
+                if selected == picker.choices.len() {
+                    '▸'
+                } else {
+                    ' '
+                }
+            ),
+            style,
+        )));
+    }
     let footer = format!(
-        " {}/{} · Enter load · Esc cancel · ↑↓/Pg scroll ",
-        selected + 1,
-        picker.choices.len()
+        " {}/{count} · Enter select · Esc cancel · ↑↓/Pg scroll ",
+        selected + 1
     );
     let widget = Paragraph::new(rows).block(
         Block::default()
@@ -10602,7 +10718,7 @@ fn slash_popup_visible(state: &TuiState) -> bool {
         && !state.show_todos
         && state.resume_picker.is_none()
         && state.path_picker.is_none()
-        && !state.resume_picker_requested
+        && state.resume_request.is_none()
         && !state.resume_loading
         && state.pending_local_auth.is_none()
         && state.pending_perm.is_none()
@@ -10918,6 +11034,10 @@ fn apply_tui_message(state: &mut TuiState, msg: ToTui) {
         }
         ToTui::RootChanged(root) => {
             state.background_compaction = None;
+            if state.resume_request.is_some() || state.resume_picker.is_some() {
+                state.close_resume_picker();
+                state.status = "ready".to_string();
+            }
             state.sandbox = root.display().to_string();
             state.sandbox_path = root;
             state.path_picker = None;
@@ -10951,24 +11071,32 @@ fn apply_tui_message(state: &mut TuiState, msg: ToTui) {
             state.status = "ready".to_string();
         }
         ToTui::ResumeChoices { request_id, result } => {
-            if state.resume_picker_requested && state.resume_request_id == request_id {
-                state.resume_picker_requested = false;
+            if state.resume_request.is_some() && state.resume_request_id == request_id {
+                state.resume_request = None;
                 match result {
-                    Ok(choices) if !choices.is_empty() => {
-                        state.resume_picker = Some(ResumePicker {
-                            choices,
+                    Ok(page) => {
+                        let picker = state.resume_picker.get_or_insert_with(|| ResumePicker {
+                            choices: Vec::new(),
                             selected: 0,
                             scroll: 0,
+                            remaining: None,
                         });
-                        state.status = "choose session to resume".to_string();
-                    }
-                    Ok(_) => {
-                        state.queue(Line_::Info(
-                            "no saved sessions; /resume NAME or PATH still works".to_string(),
-                        ));
-                        state.status = "ready".to_string();
+                        picker.choices.extend(page.choices);
+                        picker.remaining = page.remaining;
+                        let count = picker.row_count(false);
+                        if count == 0 {
+                            state.resume_picker = None;
+                            state.queue(Line_::Info(
+                                "no saved sessions; /resume NAME or PATH still works".to_string(),
+                            ));
+                            state.status = "ready".to_string();
+                        } else {
+                            picker.selected = picker.selected.min(count - 1);
+                            state.status = "choose session to resume".to_string();
+                        }
                     }
                     Err(error) => {
+                        state.resume_picker = None;
                         state.queue(Line_::Error(format!("session picker unavailable: {error}")));
                         state.status = "ready".to_string();
                     }
@@ -11431,7 +11559,7 @@ fn draw(frame: &mut ratatui::Frame, state: &mut TuiState) {
         && !state.show_todos
         && state.resume_picker.is_none()
         && state.path_picker.is_none()
-        && !state.resume_picker_requested
+        && state.resume_request.is_none()
         && !state.resume_loading
         && input_area.width > 0
         && input_area.height > 0
@@ -11722,7 +11850,7 @@ fn handle_paste(state: &mut TuiState, mut pasted: String) {
     if state.pending_perm.is_some()
         || state.show_todos
         || state.show_help
-        || state.resume_picker_requested
+        || state.resume_request.is_some()
         || state.resume_picker.is_some()
         || state.path_picker.is_some()
         || state.resume_loading
@@ -11786,16 +11914,19 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) {
         return;
     }
     if let Some(picker) = state.resume_picker.as_mut() {
-        match mouse.kind {
-            MouseEventKind::ScrollUp => picker.selected = picker.selected.saturating_sub(1),
-            MouseEventKind::ScrollDown => {
-                picker.selected = (picker.selected + 1).min(picker.choices.len().saturating_sub(1))
+        if state.resume_request.is_none() {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => picker.selected = picker.selected.saturating_sub(1),
+                MouseEventKind::ScrollDown => {
+                    picker.selected =
+                        (picker.selected + 1).min(picker.row_count(false).saturating_sub(1))
+                }
+                _ => {}
             }
-            _ => {}
         }
         return;
     }
-    if state.resume_picker_requested || state.resume_loading {
+    if state.resume_request.is_some() || state.resume_loading {
         return;
     }
     if state.show_help {
@@ -12095,13 +12226,12 @@ fn handle_resume_picker_key(
 ) -> bool {
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'd'))
     {
-        state.resume_picker_requested = false;
-        state.resume_picker = None;
+        state.close_resume_picker();
         return false;
     }
-    if state.resume_picker_requested {
+    if state.resume_request.is_some() {
         if key.code == KeyCode::Esc {
-            state.resume_picker_requested = false;
+            state.close_resume_picker();
             state.status = "session selection cancelled".to_string();
         }
         return true;
@@ -12109,7 +12239,8 @@ fn handle_resume_picker_key(
     let Some(picker) = state.resume_picker.as_mut() else {
         return false;
     };
-    if picker.choices.is_empty() {
+    let count = picker.row_count(false);
+    if count == 0 {
         state.resume_picker = None;
         return true;
     }
@@ -12119,21 +12250,23 @@ fn handle_resume_picker_key(
             state.status = "session selection cancelled".to_string();
         }
         KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
-        KeyCode::Down => {
-            picker.selected = picker
-                .selected
-                .saturating_add(1)
-                .min(picker.choices.len() - 1)
-        }
+        KeyCode::Down => picker.selected = picker.selected.saturating_add(1).min(count - 1),
         KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(6),
-        KeyCode::PageDown => {
-            picker.selected = picker
-                .selected
-                .saturating_add(6)
-                .min(picker.choices.len() - 1)
-        }
+        KeyCode::PageDown => picker.selected = picker.selected.saturating_add(6).min(count - 1),
         KeyCode::Home => picker.selected = 0,
-        KeyCode::End => picker.selected = picker.choices.len() - 1,
+        KeyCode::End => picker.selected = count - 1,
+        KeyCode::Enter if key.modifiers.is_empty() && picker.selected == picker.choices.len() => {
+            if let Some(discovery) = picker.remaining.take() {
+                let (id, cancelled) = state.start_resume_request();
+                if agent_input
+                    .send(FromTui::ResumeMore(id, discovery, cancelled))
+                    .is_err()
+                {
+                    state.close_resume_picker();
+                    state.status = "session selection unavailable".to_string();
+                }
+            }
+        }
         KeyCode::Enter if key.modifiers.is_empty() => {
             let choice = &picker.choices[picker.selected];
             let path = choice.path.clone();
@@ -12314,7 +12447,7 @@ fn handle_key(
             let _ = agent_input.send(FromTui::Quit);
         }
         (KeyCode::Char('p'), m) if is_ctrl(m) => {
-            if !state.resume_picker_requested
+            if state.resume_request.is_none()
                 && !state.resume_loading
                 && state.resume_picker.is_none()
             {
@@ -12453,14 +12586,13 @@ fn handle_key(
                 return;
             }
             if !state.agent_busy && text.trim() == "/resume" {
-                state.resume_request_id = state.resume_request_id.wrapping_add(1);
-                state.resume_picker_requested = true;
+                let (id, cancelled) = state.start_resume_request();
                 state.status = "loading saved sessions…".to_string();
                 if agent_input
-                    .send(FromTui::ResumeChoices(state.resume_request_id))
+                    .send(FromTui::ResumeChoices(id, cancelled))
                     .is_err()
                 {
-                    state.resume_picker_requested = false;
+                    state.close_resume_picker();
                     state.status = "session picker unavailable".to_string();
                 }
                 return;
@@ -12687,33 +12819,23 @@ fn parse_bool_env(raw: &str) -> Option<bool> {
 fn terminal_identity_supports_keyboard_enhancement(
     term: &str,
     term_program: &str,
-    marker_env_present: bool,
+    multiplexed: bool,
 ) -> bool {
-    if marker_env_present {
-        return true;
-    }
     let term = term.to_ascii_lowercase();
-    let term_program = term_program.to_ascii_lowercase();
+    if multiplexed || term.starts_with("screen") || term.starts_with("tmux") {
+        return false;
+    }
+    // Do not assume support from inherited marker variables or partial names.
     ["kitty", "wezterm", "alacritty", "foot", "ghostty", "rio"]
         .iter()
-        .any(|needle| term.contains(needle) || term_program.contains(needle))
-}
-
-#[cfg(unix)]
-fn terminal_env_advertises_keyboard_enhancement() -> bool {
-    let marker_env_present = [
-        "KITTY_WINDOW_ID",
-        "WEZTERM_EXECUTABLE",
-        "ALACRITTY_LOG",
-        "GHOSTTY_RESOURCES_DIR",
-    ]
-    .iter()
-    .any(|key| std::env::var_os(key).is_some());
-    terminal_identity_supports_keyboard_enhancement(
-        &std::env::var("TERM").unwrap_or_default(),
-        &std::env::var("TERM_PROGRAM").unwrap_or_default(),
-        marker_env_present,
-    )
+        .any(|name| {
+            term_program.eq_ignore_ascii_case(name)
+                || term == *name
+                || term.strip_prefix("xterm-") == Some(*name)
+                || term
+                    .strip_prefix(name)
+                    .is_some_and(|suffix| suffix == "-direct")
+        })
 }
 
 #[cfg(unix)]
@@ -12723,10 +12845,12 @@ fn terminal_supports_keyboard_enhancement() -> bool {
     {
         return on;
     }
-    if !terminal_env_advertises_keyboard_enhancement() {
-        return false;
-    }
-    crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+    // Unknown terminals use legacy keys; no query on the first-paint path.
+    terminal_identity_supports_keyboard_enhancement(
+        &std::env::var("TERM").unwrap_or_default(),
+        &std::env::var("TERM_PROGRAM").unwrap_or_default(),
+        std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some(),
+    )
 }
 
 #[cfg(not(unix))]
@@ -12734,15 +12858,14 @@ fn terminal_supports_keyboard_enhancement() -> bool {
     false
 }
 
-struct AlternateScreenGuard {
-    active: bool,
-}
+struct AlternateScreenGuard;
 
 impl AlternateScreenGuard {
     fn new() -> io::Result<Self> {
         let mut out = io::stdout();
-        crossterm::execute!(out, EnterAlternateScreen)?;
-        let guard = Self { active: true };
+        crossterm::queue!(out, EnterAlternateScreen)?;
+        crate::session::mark_tui_alternate_screen();
+        let guard = Self;
         if let Err(err) =
             crossterm::execute!(out, crossterm::cursor::Hide).and_then(|_| out.flush())
         {
@@ -12755,19 +12878,11 @@ impl AlternateScreenGuard {
 
 impl Drop for AlternateScreenGuard {
     fn drop(&mut self) {
-        if self.active {
-            let mut out = io::stdout();
-            let _ = crossterm::execute!(out, LeaveAlternateScreen, crossterm::cursor::Show);
-            let _ = out.flush();
-            self.active = false;
-        }
+        crate::session::leave_tui_alternate_screen();
     }
 }
 
-struct TerminalGuard {
-    active: bool,
-    keyboard_enhancement_enabled: bool,
-}
+struct TerminalGuard;
 
 impl TerminalGuard {
     fn new() -> io::Result<Self> {
@@ -12776,18 +12891,15 @@ impl TerminalGuard {
 
     fn with_output(out: &mut impl Write) -> io::Result<Self> {
         enable_raw_mode()?;
-        crate::session::set_tui_active(true);
-        let mut guard = Self {
-            active: true,
-            keyboard_enhancement_enabled: false,
-        };
+        crate::session::mark_tui_active();
+        let guard = Self;
         let keyboard_enhancement_enabled = terminal_supports_keyboard_enhancement();
         let keyboard_flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
 
         crossterm::queue!(out, EnableBracketedPaste)?;
         if keyboard_enhancement_enabled {
-            guard.keyboard_enhancement_enabled = true;
             crossterm::queue!(out, PushKeyboardEnhancementFlags(keyboard_flags))?;
+            crate::session::mark_tui_keyboard_enhanced();
         }
         crossterm::execute!(
             out,
@@ -12802,13 +12914,7 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        if self.active {
-            if self.keyboard_enhancement_enabled {
-                let _ = crossterm::execute!(io::stdout(), PopKeyboardEnhancementFlags);
-            }
-            crate::session::restore_terminal_if_tui();
-            self.active = false;
-        }
+        crate::session::restore_terminal_if_tui();
     }
 }
 
@@ -13180,13 +13286,25 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
                         agent.git_context = summary;
                     }
                 }
-                FromTui::ResumeChoices(request_id) => {
+                FromTui::ResumeChoices(request_id, cancelled) => {
                     let root = agent.sandbox_root.clone();
                     let seat = agent.seat.as_ref().map(|seat| seat.id.clone());
                     let ui_tx = picker_tx.clone();
                     tokio::task::spawn_blocking(move || {
-                        let result = resume_choices(&root, seat.as_deref());
-                        let _ = ui_tx.send(ToTui::ResumeChoices { request_id, result });
+                        let result = ResumeDiscovery::start(&root, seat, &cancelled)
+                            .map(|scan| scan.next_page(&cancelled));
+                        if !cancelled.load(Ordering::Relaxed) {
+                            let _ = ui_tx.send(ToTui::ResumeChoices { request_id, result });
+                        }
+                    });
+                }
+                FromTui::ResumeMore(request_id, discovery, cancelled) => {
+                    let ui_tx = picker_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let result = Ok(discovery.next_page(&cancelled));
+                        if !cancelled.load(Ordering::Relaxed) {
+                            let _ = ui_tx.send(ToTui::ResumeChoices { request_id, result });
+                        }
                     });
                 }
                 FromTui::ResumeSelected(path) => {
@@ -13371,6 +13489,7 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
     }
 
     interrupt.store(true, Ordering::SeqCst);
+    state.close_resume_picker();
     cancel_local_auth_secret(&mut state);
     state.clear_login_input();
 
@@ -16995,12 +17114,13 @@ mod tests {
                 "help" => state.show_help = true,
                 "todos" => state.show_todos = true,
                 "inspector" => state.show_inspector = true,
-                "resume" => state.resume_picker_requested = true,
+                "resume" => state.resume_request = Some(ResumeRequest::default()),
                 "resume-picker" => {
                     state.resume_picker = Some(ResumePicker {
                         choices: Vec::new(),
                         selected: 0,
                         scroll: 0,
+                        remaining: None,
                     });
                 }
                 "resume-loading" => state.resume_loading = true,
@@ -18916,27 +19036,31 @@ mod tests {
             )
         };
         key(&mut state, KeyCode::Enter);
-        let request_id = match rx.try_recv().expect("picker request") {
-            FromTui::ResumeChoices(id) => id,
+        let (request_id, cancelled) = match rx.try_recv().expect("picker request") {
+            FromTui::ResumeChoices(id, cancelled) => (id, cancelled),
             _ => panic!("unexpected command"),
         };
         key(&mut state, KeyCode::Esc);
+        assert!(cancelled.load(Ordering::Relaxed));
         assert_eq!(state.input, "/resume");
         apply_tui_message(
             &mut state,
             ToTui::ResumeChoices {
                 request_id,
-                result: Ok(vec![ResumeChoice {
-                    label: "stale".to_string(),
-                    started: "2023-11-14 22:13:20 UTC".to_string(),
-                    path: PathBuf::from("stale.jsonl"),
-                }]),
+                result: Ok(ResumePage {
+                    choices: vec![ResumeChoice {
+                        label: "stale".to_string(),
+                        started: "2023-11-14 22:13:20 UTC".to_string(),
+                        path: PathBuf::from("stale.jsonl"),
+                    }],
+                    remaining: None,
+                }),
             },
         );
         assert!(state.resume_picker.is_none());
         key(&mut state, KeyCode::Enter);
         let fresh_id = match rx.try_recv().expect("new picker request") {
-            FromTui::ResumeChoices(id) => id,
+            FromTui::ResumeChoices(id, _) => id,
             _ => panic!("unexpected command"),
         };
         assert_ne!(request_id, fresh_id);
@@ -18944,18 +19068,21 @@ mod tests {
             &mut state,
             ToTui::ResumeChoices {
                 request_id: fresh_id,
-                result: Ok(vec![
-                    ResumeChoice {
-                        label: "Latest".to_string(),
-                        started: "2023-11-14 22:13:20 UTC".to_string(),
-                        path: PathBuf::from("latest.jsonl"),
-                    },
-                    ResumeChoice {
-                        label: "Named · saved".to_string(),
-                        started: "2023-11-14 22:13:20 UTC".to_string(),
-                        path: PathBuf::from("saved.jsonl"),
-                    },
-                ]),
+                result: Ok(ResumePage {
+                    choices: vec![
+                        ResumeChoice {
+                            label: "Latest".to_string(),
+                            started: "2023-11-14 22:13:20 UTC".to_string(),
+                            path: PathBuf::from("latest.jsonl"),
+                        },
+                        ResumeChoice {
+                            label: "Named · saved".to_string(),
+                            started: "2023-11-14 22:13:20 UTC".to_string(),
+                            path: PathBuf::from("saved.jsonl"),
+                        },
+                    ],
+                    remaining: None,
+                }),
             },
         );
         key(&mut state, KeyCode::Down);
@@ -19037,25 +19164,28 @@ mod tests {
         };
         key(&mut state, KeyCode::Enter);
         let request_id = match rx.try_recv().expect("picker request") {
-            FromTui::ResumeChoices(id) => id,
+            FromTui::ResumeChoices(id, _) => id,
             _ => panic!("unexpected command"),
         };
         apply_tui_message(
             &mut state,
             ToTui::ResumeChoices {
                 request_id,
-                result: Ok(vec![ResumeChoice {
-                    label: "Named · saved".to_string(),
-                    started: "2023-11-14 22:13:20 UTC".to_string(),
-                    path: PathBuf::from("saved.jsonl"),
-                }]),
+                result: Ok(ResumePage {
+                    choices: vec![ResumeChoice {
+                        label: "Named · saved".to_string(),
+                        started: "2023-11-14 22:13:20 UTC".to_string(),
+                        path: PathBuf::from("saved.jsonl"),
+                    }],
+                    remaining: None,
+                }),
             },
         );
         key(&mut state, KeyCode::Esc);
         assert_eq!(state.input, "/resume");
         assert!(state.resume_picker.is_none() && rx.try_recv().is_err());
         key(&mut state, KeyCode::Enter);
-        assert!(matches!(rx.try_recv(), Ok(FromTui::ResumeChoices(_))));
+        assert!(matches!(rx.try_recv(), Ok(FromTui::ResumeChoices(..))));
         let (reply, _) = std::sync::mpsc::sync_channel(0);
         apply_tui_message(
             &mut state,
@@ -19065,8 +19195,82 @@ mod tests {
                 responder: reply,
             },
         );
-        assert!(state.pending_perm.is_some() && !state.resume_picker_requested);
+        assert!(state.pending_perm.is_some() && state.resume_request.is_none());
         assert_eq!(state.input, "/resume");
+    }
+
+    #[test]
+    fn resume_picker_login_mode_cancels_pending_discovery() {
+        let mut state = TuiState::new(
+            "m".into(),
+            8192,
+            ".".into(),
+            ApprovalProfile::Ask,
+            ThinkingEffort::Medium,
+        );
+        let (request_id, cancelled) = state.start_resume_request();
+        state.apply_event(AgentEvent::LoginInputMode {
+            provider: Some("openai".into()),
+        });
+        assert!(cancelled.load(Ordering::Relaxed));
+        apply_tui_message(
+            &mut state,
+            ToTui::ResumeChoices {
+                request_id,
+                result: Err("stale result".into()),
+            },
+        );
+        assert!(state.resume_request.is_none() && state.resume_picker.is_none());
+        assert!(state.status.contains("waiting for openai credentials"));
+    }
+
+    #[test]
+    fn resume_picker_can_page_past_invalid_headers() {
+        let mut state = TuiState::new(
+            "test-model".into(),
+            8192,
+            ".".into(),
+            ApprovalProfile::Ask,
+            ThinkingEffort::Medium,
+        );
+        let candidates = (0..RESUME_PAGE_CANDIDATES * 2)
+            .map(|_| (String::new(), PathBuf::new()))
+            .collect::<Vec<_>>();
+        let first = ResumeDiscovery {
+            candidates: candidates.into_iter(),
+            seat: None,
+            project_key: None,
+        }
+        .next_page(&AtomicBool::new(false));
+        assert!(first.choices.is_empty());
+        state.resume_request = Some(ResumeRequest::default());
+        apply_tui_message(
+            &mut state,
+            ToTui::ResumeChoices {
+                request_id: 0,
+                result: Ok(first),
+            },
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(handle_resume_picker_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+            &tx,
+        ));
+        let FromTui::ResumeMore(request_id, remaining, cancelled) = rx.try_recv().unwrap() else {
+            panic!("expected another page");
+        };
+        let last = remaining.next_page(&cancelled);
+        assert!(last.choices.is_empty() && last.remaining.is_none());
+        apply_tui_message(
+            &mut state,
+            ToTui::ResumeChoices {
+                request_id,
+                result: Ok(last),
+            },
+        );
+        assert!(state.resume_picker.is_none() && state.resume_request.is_none());
+        assert_eq!(state.status, "ready");
     }
 
     #[test]
@@ -19112,14 +19316,39 @@ mod tests {
             .expect("write second autosaved");
         std::fs::write(sessions.join("saved.jsonl"), source).expect("write named");
         std::fs::write(sessions.join("broken.jsonl"), "invalid session").expect("write invalid");
+        let tied = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for relative in [
+            "_latest.jsonl",
+            "autosaved-1/_latest.jsonl",
+            "autosaved-2/_latest.jsonl",
+        ] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(sessions.join(relative))
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(tied))
+                .unwrap();
+        }
+        std::fs::create_dir_all(sessions.join("not-a-file/_latest.jsonl")).unwrap();
         let previous = std::env::var_os("DEXT_SESSIONS_DIR");
         unsafe {
             std::env::set_var("DEXT_SESSIONS_DIR", &sessions);
         }
-        let choices = resume_choices(&root, None).expect("list sessions");
-        let seat_choices = resume_choices(&root, Some("missing-seat")).expect("list seat sessions");
+        let latest = crate::session::latest_session_path(&root);
+        let choices = ResumeDiscovery::start(&root, None, &AtomicBool::new(false))
+            .unwrap()
+            .next_page(&AtomicBool::new(false))
+            .choices;
+        let seat_choices =
+            ResumeDiscovery::start(&root, Some("missing-seat".into()), &AtomicBool::new(false))
+                .unwrap()
+                .next_page(&AtomicBool::new(false))
+                .choices;
         let planner_choices =
-            resume_choices(&root, Some("planner")).expect("list planner sessions");
+            ResumeDiscovery::start(&root, Some("planner".into()), &AtomicBool::new(false))
+                .unwrap()
+                .next_page(&AtomicBool::new(false))
+                .choices;
         unsafe {
             if let Some(previous) = previous {
                 std::env::set_var("DEXT_SESSIONS_DIR", previous);
@@ -19130,14 +19359,16 @@ mod tests {
         std::fs::remove_dir_all(&root).expect("remove fixture");
         assert_eq!(choices.len(), 6);
         assert_eq!(choices[0].label, "Latest");
-        assert!(choices[1].label.starts_with("Autosaved · "));
+        assert_eq!(choices[0].path, latest);
+        assert_eq!(latest, sessions.join("autosaved-1/_latest.jsonl"));
+        assert!(choices[1].label.starts_with("Named · "));
         assert!(choices.iter().any(|choice| choice.label == "Named · saved"));
         let paths = choices.iter().map(|c| c.path.as_path()).collect::<Vec<_>>();
         assert_ne!(paths[0], paths[1]);
         assert_eq!(seat_choices.len(), 3);
-        assert!(seat_choices[0].label.starts_with("Autosaved · "));
+        assert_eq!(seat_choices[0].label, "Named · saved");
         assert!(seat_choices[1].label.starts_with("Autosaved · "));
-        assert_eq!(seat_choices[2].label, "Named · saved");
+        assert!(seat_choices[2].label.starts_with("Autosaved · "));
         assert_eq!(planner_choices.len(), 4);
         assert!(
             planner_choices
@@ -19164,7 +19395,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         queue_local_auth_secret_request(&mut state, "git".to_string(), "git auth".to_string(), tx);
         state.show_help = true;
-        state.resume_picker_requested = true;
+        state.resume_request = Some(ResumeRequest::default());
         handle_paste(&mut state, "local-secret\n".to_string());
         match rx.try_recv().expect("local auth response") {
             LocalAuthSecret::Secret(secret) => assert_eq!(secret, "local-secret"),
@@ -22983,7 +23214,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn keyboard_enhancement_skips_apple_terminal_unless_forced() {
+    fn keyboard_enhancement_requires_recognized_direct_terminal() {
         assert!(!terminal_identity_supports_keyboard_enhancement(
             "xterm-256color",
             "Apple_Terminal",
@@ -22997,7 +23228,22 @@ mod tests {
         assert!(terminal_identity_supports_keyboard_enhancement(
             "xterm-256color",
             "WezTerm",
+            false
+        ));
+        assert!(!terminal_identity_supports_keyboard_enhancement(
+            "xterm-256color",
+            "WezTerm",
             true
+        ));
+        assert!(!terminal_identity_supports_keyboard_enhancement(
+            "tmux-256color",
+            "kitty",
+            false
+        ));
+        assert!(!terminal_identity_supports_keyboard_enhancement(
+            "xterm-256color",
+            "not-kitty",
+            false
         ));
     }
 

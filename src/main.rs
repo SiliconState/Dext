@@ -15740,6 +15740,10 @@ impl Agent {
     }
 
     fn set_sandbox_root(&mut self, root: PathBuf) -> Result<()> {
+        self.set_sandbox_root_with_session(root, self.session_id.clone())
+    }
+
+    fn set_sandbox_root_with_session(&mut self, root: PathBuf, session_id: String) -> Result<()> {
         let root = std::fs::canonicalize(&root)
             .with_context(|| format!("canonicalizing sandbox root {}", root.display()))?;
         if !std::fs::metadata(&root)
@@ -15748,16 +15752,14 @@ impl Agent {
         {
             anyhow::bail!("sandbox root is not a directory: {}", root.display());
         }
-        let next_lock_path = session_state_lock_path(&root, &self.session_id);
+        // Lock the destination identity before changing either root or session id.
+        let next_lock_path = session_state_lock_path(&root, &session_id);
         let same_session = self
             .state_lock
             .as_ref()
             .is_some_and(|lock| lock.path == next_lock_path);
         let next_lock = if self.session_enabled && !same_session {
-            Some(Arc::new(SessionStateLock::acquire(
-                &root,
-                &self.session_id,
-            )?))
+            Some(Arc::new(SessionStateLock::acquire(&root, &session_id)?))
         } else {
             None
         };
@@ -15786,6 +15788,7 @@ impl Agent {
         }
         self.suppress_pack_activation = false;
         self.sandbox_root = root;
+        self.session_id = session_id;
         self.shelf_registry = shelves::ShelfRegistry::discover(&self.sandbox_root);
         self.hooks = Hooks::load(&self.sandbox_root);
         self.git_context = git_summary(&self.sandbox_root);
@@ -18238,8 +18241,7 @@ impl Agent {
         path: &Path,
         expected_seat: Option<&str>,
     ) -> Result<PathBuf> {
-        let file =
-            std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let file = session::open_session_file(path)?;
         let mut reader = io::BufReader::new(file);
         let header = read_session_header_line(&mut reader, path)?;
         let source_version = persisted_session_source_version(header.trim_end())?;
@@ -18406,22 +18408,19 @@ impl Agent {
             })
             && saved_session_id.as_deref() == Some(self.session_id.as_str())
             && runtime_root == self.sandbox_root;
-        self.retire_background_session("session_load")?;
+        // Continue the saved state directory. Forks keep their fresh id and take no lock.
+        let saved_id =
+            saved_session_id.filter(|id| self.session_enabled && is_valid_session_id(id));
+        if let Some(restored) = restored_sandbox {
+            let id = saved_id.unwrap_or_else(|| self.session_id.clone());
+            self.set_sandbox_root_with_session(restored, id)?;
+        } else if let Some(saved) = saved_id.filter(|id| id != &self.session_id) {
+            self.adopt_session_id(saved)?;
+        } else {
+            self.retire_background_session("session_load")?;
+        }
         if reloading_current {
             usage = self.session_usage;
-        }
-        if let Some(restored) = restored_sandbox {
-            self.set_sandbox_root(restored)?;
-        }
-        // Continue the saved session's state dir (todos, git-auth, logs) rather
-        // than starting a fresh one per process. Forks disable session state
-        // and keep their fresh id.
-        if self.session_enabled
-            && let Some(saved) = saved_session_id
-            && saved != self.session_id
-            && is_valid_session_id(&saved)
-        {
-            self.adopt_session_id(saved)?;
         }
 
         let saved_model = model.clone();
@@ -20857,7 +20856,7 @@ fn validate_persisted_image_references(history: &[Message], source_version: u32)
 }
 
 fn read_session_jsonl(path: &Path) -> Result<(SessionHeader, Vec<Message>)> {
-    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let file = session::open_session_file(path)?;
     let mut reader = io::BufReader::new(file);
     let header_line = read_session_header_line(&mut reader, path)?;
     let source_version = persisted_session_source_version(header_line.trim_end())?;
@@ -21853,15 +21852,7 @@ fn doctor_latest_session_path(root: &Path) -> std::result::Result<PathBuf, Strin
         if !metadata.is_file() {
             continue;
         }
-        let Some(modified) = metadata.modified().ok() else {
-            continue;
-        };
-        if newest
-            .as_ref()
-            .is_none_or(|(current, _)| modified >= *current)
-        {
-            newest = Some((modified, path));
-        }
+        session::consider_latest_session(&mut newest, &path, metadata.modified().ok());
     }
     Ok(newest.map(|(_, path)| path).unwrap_or(legacy))
 }
