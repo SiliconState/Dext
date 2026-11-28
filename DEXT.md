@@ -25,7 +25,6 @@ The `bash` tool is deliberately atomic. Dext launches bash in a separate process
   confinement, tool risk/validation policy, and runtime work-state controls.
 - `src/pack_runtime.rs`, `src/packs.rs`, `src/shelves.rs` — bounded executable pack runtime protocol, shelf-contained pack creation/discovery/invocation, and typed ability metadata.
 - `src/tui.rs` — Ratatui inline TUI using the regular terminal buffer.
-- `vendor/ratatui-core/` — exact upstream source plus Dext's narrow inline-terminal compatibility patch.
 - `benches/dext_bench.rs` — criterion perf harness.
 
 ## Self-modification
@@ -37,7 +36,6 @@ When changing Dext itself:
    - `cargo clippy -p dext --all-targets --all-features --locked --no-deps -- -D warnings`
    - `cargo audit --deny warnings`
    - `cargo deny check licenses`
-   - `cargo test -p ratatui-core --lib --locked`
    - `cargo build --release --locked`
    - `cargo test --release --locked`
    - If `src/tui.rs` or terminal dependencies changed: `cargo test --release --locked --test tui_smoke -- --nocapture`

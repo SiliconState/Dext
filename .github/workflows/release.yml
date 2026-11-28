@@ -111,6 +111,9 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
           - os: macos-15-intel
             target: x86_64-apple-darwin
             archive: tar.gz
@@ -169,15 +172,15 @@ jobs:
           }
           & ./scripts/install.ps1 -Help | Out-Null
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --profile dist --locked --target ${{ matrix.target }}
       - name: Test Windows PowerShell installer
         if: runner.os == 'Windows'
         shell: powershell
-        run: ./scripts/test_install.ps1 -DextBinary ./target/${{ matrix.target }}/release/dext.exe
+        run: ./scripts/test_install.ps1 -DextBinary ./target/${{ matrix.target }}/dist/dext.exe
       - name: Test PowerShell 7 installer
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/test_install.ps1 -DextBinary ./target/${{ matrix.target }}/release/dext.exe
+        run: ./scripts/test_install.ps1 -DextBinary ./target/${{ matrix.target }}/dist/dext.exe
       - name: Run release tests
         if: runner.os != 'Windows'
         run: cargo test --release --locked --target ${{ matrix.target }}
@@ -203,7 +206,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           archive="dext-${GITHUB_REF_NAME}-${TARGET}.tar.gz"
           mkdir -p package dist verify
-          cp "target/${TARGET}/release/dext" README.md LICENSE package/
+          cp "target/${TARGET}/dist/dext" README.md LICENSE package/
           COPYFILE_DISABLE=1 tar -C package -czf "dist/${archive}" dext README.md LICENSE
           tar -C verify -xzf "dist/${archive}"
           test "$(verify/dext --version)" = "dext ${version}"
@@ -218,7 +221,7 @@ jobs:
           $target = "${{ matrix.target }}"
           $archive = "dext-$($env:GITHUB_REF_NAME)-$target.zip"
           New-Item -ItemType Directory -Force package, dist, verify | Out-Null
-          Copy-Item -Path "target\$target\release\dext.exe", README.md, LICENSE -Destination package
+          Copy-Item -Path "target\$target\dist\dext.exe", README.md, LICENSE -Destination package
           Compress-Archive -Path package\* -DestinationPath "dist\$archive"
           Expand-Archive -Path "dist\$archive" -DestinationPath verify
           $reported = (& .\verify\dext.exe --version).Trim()
@@ -264,8 +267,8 @@ jobs:
             find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) \
               -printf '%f\0' | sort -z
           )
-          if [[ "${#archives[@]}" -ne 4 ]]; then
-            printf 'expected 4 release archives, found %s\n' "${#archives[@]}" >&2
+          if [[ "${#archives[@]}" -ne 5 ]]; then
+            printf 'expected 5 release archives, found %s\n' "${#archives[@]}" >&2
             exit 1
           fi
           test -s dext.cdx.json

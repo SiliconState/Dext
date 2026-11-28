@@ -552,10 +552,13 @@ fn openai_responses_model_specs(
     specs
 }
 
-fn model_has_family_fragment(model: &str, fragments: &[&str]) -> bool {
+pub(crate) fn model_has_family_fragment(model: &str, fragments: &[&str]) -> bool {
     let model = model.trim().to_ascii_lowercase();
     let model = model.rsplit('/').next().unwrap_or(&model);
-    let model = model.strip_prefix("claude-").unwrap_or(model);
+    let model = model
+        .strip_prefix("claude-")
+        .unwrap_or(model)
+        .trim_end_matches("[1m]");
     fragments.iter().any(|fragment| {
         model
             .strip_prefix(fragment)

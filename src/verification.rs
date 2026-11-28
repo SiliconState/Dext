@@ -338,6 +338,9 @@ pub(crate) fn workspace_fingerprint_for_tool(
     extra_env: &[(String, String)],
     execution_profile: &str,
 ) -> Option<String> {
+    if crate::tool_children_inherit_credentials() {
+        return None;
+    }
     let command_root = std::fs::canonicalize(root).ok()?;
     if !command_root.is_dir() {
         return None;
@@ -345,7 +348,6 @@ pub(crate) fn workspace_fingerprint_for_tool(
     let top = git_toplevel(&command_root)?;
     let head = crate::run_internal_git_command(&top, &["rev-parse", "--verify", "HEAD"]).ok()?;
     let raw = crate::run_internal_git_command(&top, &["diff", "--raw", "-z", "HEAD", "--"]).ok()?;
-    let tracked = crate::run_internal_git_command(&top, &["ls-files", "-z"]).ok()?;
     let index = crate::run_internal_git_command(&top, &["ls-files", "--stage", "-z"]).ok()?;
     let untracked = crate::run_internal_git_command(
         &top,
@@ -353,28 +355,29 @@ pub(crate) fn workspace_fingerprint_for_tool(
     )
     .ok()?;
     let ignored_build_inputs = if is_dext_package(&top) {
-        crate::run_internal_git_command(
-            &top,
-            &[
-                "ls-files",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "-z",
-                "--",
-                ".",
-                ":(exclude)target/**",
-                ":(exclude).dext/**",
-                ":(exclude).auto/**",
-            ],
+        Some(
+            crate::run_internal_git_command(
+                &top,
+                &[
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "-z",
+                    "--",
+                    ".",
+                    ":(exclude)target/**",
+                    ":(exclude).dext/**",
+                    ":(exclude).auto/**",
+                ],
+            )
+            .ok()?,
         )
-        .ok()
     } else {
         None
     };
     if !head.success()
         || !raw.success()
-        || !tracked.success()
         || !index.success()
         || !untracked.success()
         || ignored_build_inputs
@@ -384,7 +387,15 @@ pub(crate) fn workspace_fingerprint_for_tool(
         return None;
     }
 
-    let mut paths = nul_paths(&tracked.stdout)?;
+    let mut paths = index
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let tab = entry.iter().position(|&byte| byte == b'\t')?;
+            Some(PathBuf::from(std::str::from_utf8(&entry[tab + 1..]).ok()?))
+        })
+        .collect::<Option<Vec<_>>>()?;
     paths.extend(nul_paths(&untracked.stdout)?);
     if let Some(ignored) = ignored_build_inputs {
         paths.extend(nul_paths(&ignored.stdout)?.into_iter().filter(|path| {
@@ -447,10 +458,10 @@ pub(crate) fn workspace_fingerprint_for_tool(
             if total_bytes > FINGERPRINT_TOTAL_BYTES_MAX {
                 return None;
             }
-            hash_file(&mut hash, &path)?;
+            hash_file(&mut hash, &path, target.len())?;
         } else if metadata.is_file() {
             hash.update(b"file\0");
-            hash_file(&mut hash, &path)?;
+            hash_file(&mut hash, &path, metadata.len())?;
         } else {
             return None;
         }
@@ -459,13 +470,29 @@ pub(crate) fn workspace_fingerprint_for_tool(
     Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn hash_file(hash: &mut Sha256, path: &Path) -> Option<()> {
-    let mut file = File::open(path).ok()?;
+fn hash_file(hash: &mut Sha256, path: &Path, expected_len: u64) -> Option<()> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() != expected_len {
+        return None;
+    }
+    // Bound the actual read, not just the size reported before opening.
+    let mut file = file.take(expected_len.checked_add(1)?);
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let read = file.read(&mut buffer).ok()?;
         if read == 0 {
-            return Some(());
+            return (file.limit() == 1).then_some(());
+        }
+        if file.limit() == 0 {
+            return None;
         }
         hash.update(&buffer[..read]);
     }
@@ -561,7 +588,7 @@ fn hash_external_build_inputs(hash: &mut Sha256, command_root: &Path) -> Option<
         }
         hash.update(target.len().to_le_bytes());
         hash_file_mode(hash, &target);
-        hash_file(hash, &path)?;
+        hash_file(hash, &path, target.len())?;
     }
     Some(())
 }
@@ -861,6 +888,20 @@ mod tests {
             "workspace-unavailable"
         );
         assert_eq!(evidence_status(false, Some("a"), Some("a")), "failed");
+    }
+
+    #[test]
+    fn verification_hash_rejects_size_changes_and_nonregular_files() {
+        let root = crate::main_tests::temp_test_dir("verification-hash-size");
+        let path = root.join("file");
+        std::fs::write(&path, b"abc").unwrap();
+        let mut hash = Sha256::new();
+        assert!(hash_file(&mut hash, &path, 2).is_none());
+        assert!(hash_file(&mut hash, &path, 4).is_none());
+        assert!(hash_file(&mut hash, &root, 0).is_none());
+        assert!(hash_file(&mut hash, &path, 3).is_some());
+        assert_eq!(hash.finalize(), Sha256::digest(b"abc"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

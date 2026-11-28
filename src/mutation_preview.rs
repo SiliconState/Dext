@@ -237,8 +237,9 @@ fn apply_prepared_mutation_with_hook(
         .parent()
         .ok_or_else(|| format!("mutation path has no parent: {}", prepared.path.display()))?;
     validate_destination(root, prepared)?;
-    ensure_parent_directories(root, prepared, parent)?;
-    validate_destination(root, prepared)?;
+    if ensure_parent_directories(root, prepared, parent)? {
+        validate_destination(root, prepared)?;
+    }
 
     let temp = create_temp_file(parent, &prepared.path, &prepared.expected)?;
     let write_result = (|| -> Result<(), String> {
@@ -307,12 +308,13 @@ fn capture_expected(path: &Path) -> Result<(ExpectedFile, Vec<u8>), String> {
     let file_metadata = file
         .metadata()
         .map_err(|error| format!("failed to inspect open file {}: {error}", path.display()))?;
-    let expected_fingerprint = fingerprint(&file_metadata, &bytes);
+    let sha256 = Sha256::digest(&bytes).into();
+    let expected_fingerprint = fingerprint(&file_metadata, sha256);
     let current = std::fs::symlink_metadata(path)
         .map_err(|error| format!("file changed while preparing {}: {error}", path.display()))?;
     if current.file_type().is_symlink()
         || !current.is_file()
-        || fingerprint(&current, &bytes) != expected_fingerprint
+        || fingerprint(&current, sha256) != expected_fingerprint
     {
         return Err(format!(
             "file changed while preparing {}; re-read and retry",
@@ -326,7 +328,7 @@ fn ensure_parent_directories(
     root: &Path,
     prepared: &PreparedMutation,
     parent: &Path,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut missing = Vec::new();
     let mut cursor = parent;
     loop {
@@ -386,6 +388,7 @@ fn ensure_parent_directories(
         }
     }
 
+    let changed = !missing.is_empty();
     let mut current = cursor.to_path_buf();
     for name in missing.into_iter().rev() {
         current.push(name);
@@ -434,7 +437,7 @@ fn ensure_parent_directories(
             ));
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn validate_destination(root: &Path, prepared: &PreparedMutation) -> Result<(), String> {
@@ -468,13 +471,10 @@ fn stale_error(prepared: &PreparedMutation, reason: &str) -> String {
     )
 }
 
-fn fingerprint(metadata: &std::fs::Metadata, bytes: &[u8]) -> FileFingerprint {
+fn fingerprint(metadata: &std::fs::Metadata, sha256: [u8; 32]) -> FileFingerprint {
     #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let digest = Sha256::digest(bytes);
-    let mut sha256 = [0u8; 32];
-    sha256.copy_from_slice(&digest);
     FileFingerprint {
         len: metadata.len(),
         modified_ns: metadata

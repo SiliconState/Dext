@@ -2,14 +2,48 @@ use crate::provider::RequestContract;
 use crate::streaming::{ProviderStreamParser, SseDecoder};
 use crate::{
     Agent, AgentEvent, Block, Usage, build_compacted_history, millis_u64,
-    render_compaction_evidence, sha256_hex_str, summarize_inline, tool_journal,
+    render_compaction_evidence, sha256_hex_str, summarize_inline,
 };
 use anyhow::{Context as _, Result, bail};
 use futures_util::StreamExt as _;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+pub(crate) fn prefix_digest(prefix: &[crate::Message]) -> Option<String> {
+    struct BoundedHash {
+        hash: Sha256,
+        remaining: usize,
+    }
+    impl std::io::Write for BoundedHash {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.remaining = self
+                .remaining
+                .checked_sub(bytes.len())
+                .ok_or_else(|| std::io::Error::other("compaction prefix exceeds its byte limit"))?;
+            self.hash.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = BoundedHash {
+        hash: Sha256::new(),
+        remaining: 4 * 1024 * 1024,
+    };
+    serde_json::to_writer(&mut writer, prefix).ok()?;
+    Some(
+        writer
+            .hash
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
 
 pub(crate) fn background_default() -> bool {
     crate::env_flag_default("DEXT_BACKGROUND_COMPACT", true)
@@ -47,6 +81,7 @@ pub(crate) struct BackgroundJob {
     pub(crate) split: usize,
     pub(crate) preserved: Vec<crate::Message>,
     pub(crate) before_chars: usize,
+    pub(crate) terminal_emitted: bool,
 }
 
 pub(crate) struct SummaryRequest {
@@ -173,7 +208,6 @@ impl SummaryRequest {
                     let plan = crate::orchestrator::classify_stream_error(&message);
                     // Speculation must not compete with a rate-limited foreground request.
                     if !plan.retry
-                        || !self.contract.is_responses()
                         || attempt == crate::MAX_STREAM_ATTEMPTS
                         || (self.speculative && summary_rate_limited(&message))
                     {
@@ -500,10 +534,13 @@ impl Agent {
         }
         self.background.history_epoch = self.background.history_epoch.wrapping_add(1);
         self.background.config_epoch = self.background.config_epoch.wrapping_add(1);
-        if let Some(job) = self.background.job.take() {
+        if let Some(mut job) = self.background.job.take() {
             job.worker.cancel.store(true, Ordering::SeqCst);
             job.worker.task.abort();
-            self.background_event(&job, "cancelled", reason, 0, None);
+            if !job.terminal_emitted {
+                self.background_event(&job, "cancelled", reason, 0, None);
+                job.terminal_emitted = true;
+            }
             self.background.job = Some(job);
             self.background.cooldown = Some(std::time::Instant::now());
         }
@@ -535,7 +572,9 @@ impl Agent {
                 let _ = (&mut job.worker.task).await;
             }
             self.account_background(&job);
-            self.background_event(&job, "cancelled", reason, 0, None);
+            if !job.terminal_emitted {
+                self.background_event(&job, "cancelled", reason, 0, None);
+            }
         }
     }
 
@@ -556,8 +595,8 @@ impl Agent {
             && job.config_epoch == self.background.config_epoch
             && job.config_digest == self.background_config_digest()
             && self.history.len() >= job.split
-            && tool_journal::input_sha256(&json!(&self.history[..job.split]))
-                .is_ok_and(|digest| digest == job.prefix_digest)
+            && prefix_digest(&self.history[..job.split])
+                .is_some_and(|digest| digest == job.prefix_digest)
             && Self::compact_split_is_pair_safe(&self.history, job.split)
     }
 
@@ -575,7 +614,9 @@ impl Agent {
                 let _ = (&mut job.worker.task).await;
             }
             self.account_background(&job);
-            self.background_event(&job, "discarded", "invalidated", 0, None);
+            if !job.terminal_emitted {
+                self.background_event(&job, "discarded", "invalidated", 0, None);
+            }
             self.background.cooldown = Some(std::time::Instant::now());
             return false;
         }
@@ -706,11 +747,9 @@ impl Agent {
         if !Self::history_pairs_closed(&self.history[..split]) {
             return Ok(());
         }
-        let prefix = json!(&self.history[..split]);
-        if serde_json::to_vec(&prefix)?.len() > 4 * 1024 * 1024 {
+        let Some(prefix_digest) = prefix_digest(&self.history[..split]) else {
             return Ok(());
-        }
-        let prefix_digest = tool_journal::input_sha256(&prefix)?;
+        };
         if self.background.last_prefix.as_ref() == Some(&prefix_digest) {
             return Ok(());
         }
@@ -741,6 +780,7 @@ impl Agent {
             split,
             preserved,
             before_chars: self.history_chars(),
+            terminal_emitted: false,
         };
         self.background.last_prefix = Some(prefix_digest);
         self.background_event(&job, "running", "soft_threshold", 0, None);

@@ -1,8 +1,9 @@
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 
 use crate::events::UiResponse;
 
@@ -18,14 +19,19 @@ fn valid_token(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
+pub(crate) fn contains_unsafe_runtime_control(text: &str, multiline: bool) -> bool {
+    text.chars().any(|ch| {
+        matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || (ch.is_control() && !(multiline && matches!(ch, '\n' | '\t')))
+    })
+}
+
 fn value_contains_unsafe_control(value: &Value) -> bool {
     match value {
-        Value::String(text) => text
-            .chars()
-            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t')),
+        Value::String(text) => contains_unsafe_runtime_control(text, true),
         Value::Array(items) => items.iter().any(value_contains_unsafe_control),
         Value::Object(fields) => fields.iter().any(|(key, value)| {
-            key.chars().any(char::is_control) || value_contains_unsafe_control(value)
+            contains_unsafe_runtime_control(key, false) || value_contains_unsafe_control(value)
         }),
         _ => false,
     }
@@ -71,9 +77,7 @@ pub(crate) fn validate_response(response: &UiResponse) -> Result<(), String> {
             }
             if message.trim().is_empty()
                 || message.len() > UI_ERROR_MESSAGE_CAP
-                || message
-                    .chars()
-                    .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+                || contains_unsafe_runtime_control(message, true)
             {
                 return Err("pack UI response error message exceeds its limit".to_string());
             }
@@ -221,7 +225,7 @@ impl PendingUiRequest {
 }
 
 pub(crate) struct UiBridge {
-    rx: Mutex<mpsc::Receiver<UiReply>>,
+    rx: mpsc::Receiver<UiReply>,
     interrupt: Arc<AtomicBool>,
     pub(crate) next_id: u64,
     pub(crate) ready: Arc<AtomicBool>,
@@ -232,7 +236,7 @@ pub(crate) struct UiBridge {
 impl UiBridge {
     pub(crate) fn new(rx: mpsc::Receiver<UiReply>, interrupt: Arc<AtomicBool>) -> Self {
         Self {
-            rx: Mutex::new(rx),
+            rx,
             interrupt,
             next_id: 0,
             ready: Arc::new(AtomicBool::new(true)),
@@ -256,23 +260,34 @@ impl UiBridge {
         self.pending.begin(id.to_string())
     }
 
-    pub(crate) fn wait(&self, id: &str) -> UiResponse {
-        let response = self.wait_inner(id);
-        self.pending.finish(id);
-        response
+    pub(crate) async fn wait(&mut self, id: &str) -> UiResponse {
+        struct FinishRequest<'a>(Arc<PendingUiRequest>, &'a str);
+        impl Drop for FinishRequest<'_> {
+            fn drop(&mut self) {
+                self.0.finish(self.1);
+            }
+        }
+        let _request = FinishRequest(Arc::clone(&self.pending), id);
+        self.wait_inner(id).await
     }
 
-    fn wait_inner(&self, id: &str) -> UiResponse {
+    async fn wait_inner(&mut self, id: &str) -> UiResponse {
         let deadline = Instant::now() + REPLY_TIMEOUT;
-        let Ok(rx) = self.rx.lock() else {
-            return UiResponse::error("unavailable", "the host UI response channel is unavailable");
-        };
         while !self.interrupt.load(Ordering::SeqCst) && Instant::now() < deadline {
-            match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(reply) if reply.id == id => return reply.response,
-                Ok(reply) => self.pending.unclaim(&reply.id),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(200));
+            match tokio::time::timeout(timeout, self.rx.recv()).await {
+                Ok(Some(reply)) if reply.id == id => {
+                    return if self.interrupt.load(Ordering::SeqCst) {
+                        UiResponse::Cancelled
+                    } else {
+                        reply.response
+                    };
+                }
+                Ok(Some(reply)) => self.pending.unclaim(&reply.id),
+                Err(_) => {}
+                Ok(None) => {
                     return UiResponse::error("disconnected", "the host input bridge closed");
                 }
             }
@@ -290,23 +305,51 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn pending_request_accepts_only_one_matching_response() {
+    #[tokio::test]
+    async fn pending_request_accepts_only_one_matching_response() {
         let interrupt = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::sync_channel(1);
-        let bridge = UiBridge::new(rx, interrupt);
+        let (tx, rx) = mpsc::channel(1);
+        let mut bridge = UiBridge::new(rx, interrupt);
         bridge.begin("ui-1").unwrap();
         assert!(!bridge.pending.claim("stale"));
         assert!(bridge.pending.claim("ui-1"));
         assert!(!bridge.pending.claim("ui-1"));
-        tx.send(UiReply {
+        tx.try_send(UiReply {
             id: "ui-1".to_string(),
             response: UiResponse::Ok { value: json!(1) },
         })
         .unwrap();
-        assert_eq!(bridge.wait("ui-1"), UiResponse::Ok { value: json!(1) });
+        assert_eq!(
+            bridge.wait("ui-1").await,
+            UiResponse::Ok { value: json!(1) }
+        );
         assert!(!bridge.pending.claim("ui-1"));
         bridge.begin("ui-2").unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_a_wait_releases_the_pending_slot() {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut bridge = UiBridge::new(rx, Arc::new(AtomicBool::new(false)));
+        bridge.begin("ui-1").unwrap();
+        let mut wait = Box::pin(bridge.wait("ui-1"));
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        drop(wait);
+        bridge.begin("ui-2").unwrap();
+    }
+
+    #[test]
+    fn bidi_and_unicode_line_controls_are_rejected_in_ui_payloads() {
+        for ch in ['\u{2028}', '\u{2029}', '\u{202e}', '\u{2066}', '\u{2069}'] {
+            let text = format!("safe{ch}unsafe");
+            assert!(
+                validate_response(&UiResponse::Ok {
+                    value: json!({"nested": [text]})
+                })
+                .is_err()
+            );
+            assert!(validate_response(&UiResponse::error("error", text)).is_err());
+        }
     }
 
     #[test]

@@ -2614,6 +2614,7 @@ mod tests {
             cache_create: 0,
             cache_read: 0,
             cost_usd: None,
+            unpriced_cost_usd: 0.0,
         };
 
         assert_eq!(adaptive_tool_result_cap(&usage, "demo-200k", 12_000), 6_000);
@@ -3154,6 +3155,7 @@ mod tests {
             cache_create: 0,
             cache_read: 0,
             cost_usd: None,
+            unpriced_cost_usd: 0.0,
         };
         let ui_cap = adaptive_tool_ui_cap_for_window(&usage, 200_000, 8_000);
         let result_cap = adaptive_tool_result_cap(&usage, "demo-200k", 12_000);

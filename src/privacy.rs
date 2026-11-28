@@ -1,6 +1,7 @@
 //! Privacy policy and redaction: deciding whether text may leave the machine
 //! (clipboard, transcripts, provider payloads) and scrubbing what may not.
 
+use std::borrow::Cow;
 use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
@@ -126,15 +127,28 @@ pub(crate) fn secretish_assignment_has_value(segment: &str) -> bool {
     (secretish_key_name(key) && value_len >= 6) || (secretish_code_key(key) && value_len >= 12)
 }
 
-pub(crate) fn compact_key_name(key: &str) -> String {
-    key.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .flat_map(|c| c.to_lowercase())
-        .collect()
+fn compact_key_name<'a>(key: &str, buffer: &'a mut [u8; 64]) -> Cow<'a, str> {
+    let mut bytes = key
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|byte| byte.to_ascii_lowercase());
+    let mut len = 0;
+    for byte in bytes.by_ref() {
+        if len == buffer.len() {
+            let mut full = std::str::from_utf8(buffer).expect("ASCII key").to_owned();
+            full.push(char::from(byte));
+            full.extend(bytes.map(char::from));
+            return Cow::Owned(full);
+        }
+        buffer[len] = byte;
+        len += 1;
+    }
+    Cow::Borrowed(std::str::from_utf8(&buffer[..len]).expect("ASCII key"))
 }
 
 pub(crate) fn secretish_key_name(key: &str) -> bool {
-    let compact = compact_key_name(key);
+    let mut buffer = [0; 64];
+    let compact = compact_key_name(key, &mut buffer);
     compact == "auth"
         || compact == "authorization"
         || compact == "passwd"
@@ -148,7 +162,7 @@ pub(crate) fn secretish_key_name(key: &str) -> bool {
 
 pub(crate) fn secretish_code_key(key: &str) -> bool {
     matches!(
-        compact_key_name(key).as_str(),
+        compact_key_name(key, &mut [0; 64]).as_ref(),
         "code" | "oauthcode" | "authorizationcode"
     )
 }
@@ -177,22 +191,34 @@ pub(crate) fn contains_known_secret_token(text: &str) -> bool {
                     '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}'
                 )
         });
-        let len = token.chars().count();
-        if len < 8 {
-            return false;
-        }
-        let lower = token.to_ascii_lowercase();
-        lower.starts_with("sk-")
-            || lower.starts_with("sk_")
-            || lower.starts_with("xoxb-")
-            || lower.starts_with("xoxp-")
-            || lower.starts_with("ghp_")
-            || lower.starts_with("github_pat_")
-            || lower.starts_with("glpat-")
-            || lower.starts_with("ya29.")
-            || (lower.starts_with("ac_") && len >= 16)
-            || (token.starts_with("AIza") && len >= 20)
+        known_secret_token(token)
     })
+}
+
+fn known_secret_token(token: &str) -> bool {
+    let token = token.trim_matches('.');
+    let len = token.len();
+    len >= 8
+        && ([
+            "sk-",
+            "sk_",
+            "xoxb-",
+            "xoxp-",
+            "ghp_",
+            "github_pat_",
+            "glpat-",
+            "ya29.",
+        ]
+        .iter()
+        .any(|prefix| {
+            token
+                .get(..prefix.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        }) || (len >= 16
+            && token
+                .get(..3)
+                .is_some_and(|start| start.eq_ignore_ascii_case("ac_")))
+            || (len >= 20 && token.starts_with("AIza")))
 }
 
 pub(crate) fn looks_like_public_clipboard_reference(text: &str) -> bool {
@@ -613,15 +639,66 @@ impl PrivacyFindingCounts {
 
 pub(crate) fn redact_sensitive_text(text: &str) -> PrivacyRedaction {
     let mut counts = PrivacyFindingCounts::default();
-    let mut out = redact_private_key_blocks(text, &mut counts);
-    out = redact_secret_assignments(&out, &mut counts);
-    out = redact_digit_sequences(&out, &mut counts);
-    PrivacyRedaction { text: out, counts }
+    let out = redact_private_key_blocks(text, &mut counts);
+    // Handle authorities before assignment heuristics mistake the userinfo's
+    // colon for a key/value delimiter and consume the host or path.
+    let out = redact_standalone_credentials(&out, &mut counts);
+    let out = redact_secret_assignments(&out, &mut counts);
+    let out = redact_digit_sequences(&out, &mut counts);
+    PrivacyRedaction {
+        text: out.into_owned(),
+        counts,
+    }
 }
 
-pub(crate) fn redact_private_key_blocks(text: &str, counts: &mut PrivacyFindingCounts) -> String {
+fn redact_standalone_credentials<'a>(
+    text: &'a str,
+    counts: &mut PrivacyFindingCounts,
+) -> Cow<'a, str> {
+    let mut spans = Vec::new();
+    let mut rest = text;
+    while let Some((_, tail)) = rest.split_once("://") {
+        let start = text.len() - tail.len();
+        let end = tail
+            .find(|ch: char| {
+                ch.is_whitespace()
+                    || matches!(ch, '/' | '?' | '#' | '\'' | '"' | '`' | '<' | '>' | '\\')
+            })
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        if let Some((userinfo, host)) = authority.rsplit_once('@')
+            && !userinfo.is_empty()
+            && !host.is_empty()
+        {
+            spans.push((start, start + userinfo.len(), "[REDACTED_SECRET]"));
+        }
+        rest = &tail[end..];
+    }
+    for token in
+        text.split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')))
+    {
+        if known_secret_token(token) {
+            let offset = token.as_ptr() as usize - text.as_ptr() as usize;
+            spans.push((offset, offset + token.len(), "[REDACTED_SECRET]"));
+        }
+    }
+    spans.sort_unstable_by_key(|(start, _, _)| *start);
+    let mut covered = 0;
+    for &(start, end, _) in &spans {
+        if start >= covered {
+            counts.api_key = counts.api_key.saturating_add(1);
+        }
+        covered = covered.max(end);
+    }
+    redact_by_labeled_spans(text, spans)
+}
+
+pub(crate) fn redact_private_key_blocks<'a>(
+    text: &'a str,
+    counts: &mut PrivacyFindingCounts,
+) -> Cow<'a, str> {
     if !text.contains("PRIVATE KEY-----") {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     let mut in_key = false;
@@ -645,10 +722,13 @@ pub(crate) fn redact_private_key_blocks(text: &str, counts: &mut PrivacyFindingC
         }
         out.push_str(segment);
     }
-    out
+    Cow::Owned(out)
 }
 
-pub(crate) fn redact_secret_assignments(text: &str, counts: &mut PrivacyFindingCounts) -> String {
+pub(crate) fn redact_secret_assignments<'a>(
+    text: &'a str,
+    counts: &mut PrivacyFindingCounts,
+) -> Cow<'a, str> {
     let mut spans = Vec::new();
     let mut line_start = 0usize;
     for segment in text.split_inclusive('\n') {
@@ -696,10 +776,15 @@ pub(crate) fn secret_assignment_value_spans(line: &str) -> Vec<(usize, usize)> {
         };
         scan_from = end.max(scan_from);
         let value = &line[start..end];
-        if !secret_assignment_value_looks_real(value) {
+        let quote = line[..start]
+            .chars()
+            .next_back()
+            .filter(|ch| matches!(ch, '"' | '\'' | '`'));
+        let unterminated = quote.is_some() && end == line.len();
+        if !unterminated && !secret_assignment_value_looks_real(value) {
             continue;
         }
-        let quoted = line[..start].ends_with(['"', '\'', '`']);
+        let quoted = quote.is_some();
         if !quoted && unquoted_assignment_value_is_code(prefix, value) {
             continue;
         }
@@ -770,7 +855,7 @@ pub(crate) fn secret_assignment_candidate_span(
                 return (offset > 0).then_some((start, start.saturating_add(offset)));
             }
         }
-        return None;
+        return (start < line.len()).then_some((start, line.len()));
     }
 
     if line
@@ -798,9 +883,10 @@ pub(crate) fn secret_assignment_candidate_span(
 }
 
 pub(crate) fn redaction_secret_key_name(key: &str) -> bool {
-    let compact = compact_key_name(key);
+    let mut buffer = [0; 64];
+    let compact = compact_key_name(key, &mut buffer);
     matches!(
-        compact.as_str(),
+        compact.as_ref(),
         "auth"
             | "authorization"
             | "passwd"
@@ -857,7 +943,10 @@ pub(crate) fn secret_assignment_value_looks_real(value: &str) -> bool {
         && !candidate.starts_with("std::env")
 }
 
-pub(crate) fn redact_digit_sequences(text: &str, counts: &mut PrivacyFindingCounts) -> String {
+pub(crate) fn redact_digit_sequences<'a>(
+    text: &'a str,
+    counts: &mut PrivacyFindingCounts,
+) -> Cow<'a, str> {
     let mut spans = Vec::new();
     let mut start: Option<usize> = None;
     let mut digits = String::new();
@@ -933,18 +1022,19 @@ pub(crate) fn byte_boundary_ok(bytes: &[u8], start: usize, end: usize) -> bool {
         && !after.is_some_and(|b| b.is_ascii_alphanumeric())
 }
 
-pub(crate) fn redact_by_labeled_spans(
-    text: &str,
+fn redact_by_labeled_spans<'a>(
+    text: &'a str,
     mut spans: Vec<(usize, usize, &'static str)>,
-) -> String {
+) -> Cow<'a, str> {
     if spans.is_empty() {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
     spans.sort_by_key(|(s, _, _)| *s);
     let mut out = String::with_capacity(text.len());
     let mut last = 0usize;
     for (start, end, replacement) in spans {
         if start < last {
+            last = last.max(end);
             continue;
         }
         out.push_str(&text[last..start]);
@@ -952,7 +1042,7 @@ pub(crate) fn redact_by_labeled_spans(
         last = end;
     }
     out.push_str(&text[last..]);
-    out
+    Cow::Owned(out)
 }
 
 pub(crate) fn normalized_numeric_label_before(text: &str, start: usize) -> String {

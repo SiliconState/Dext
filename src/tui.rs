@@ -163,7 +163,10 @@ fn steering_bg() -> Color {
 const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const LIVE_BACKEND_RING_CAP: usize = 256_000;
 const LIVE_BACKEND_MAX_TOOLS: usize = 8;
-const LIVE_OUTPUT_DRAIN_BATCH: usize = 32;
+const STREAM_BURST_INTERVAL: Duration = Duration::from_millis(24);
+const STREAM_BURST_EVENT_CAP: usize = 256;
+const STREAM_BURST_BYTE_CAP: usize = 256 * 1024;
+const LIVE_OUTPUT_QUEUE_CAP: usize = 256;
 const WELCOME_RIGHT_MIN_WIDTH: usize = 80;
 const WELCOME_LABEL_GUTTER: usize = 14;
 const TIPS: &[&str] = &[
@@ -352,6 +355,10 @@ enum Line_ {
 
 enum ToTui {
     Event(AgentEvent),
+    LiveDelta {
+        event: AgentEvent,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    },
     PermissionRequest {
         name: String,
         input: Value,
@@ -415,7 +422,7 @@ enum FromTui {
 
 struct TuiSink {
     tx: tokio::sync::mpsc::UnboundedSender<ToTui>,
-    live_tx: tokio::sync::mpsc::Sender<AgentEvent>,
+    live_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl EventSink for TuiSink {
@@ -424,7 +431,7 @@ impl EventSink for TuiSink {
         let _ = self.tx.send(ToTui::Event(event));
     }
     fn request_permission(&mut self, name: &str, input: &Value) -> Choice {
-        let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel(0);
+        let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel(1);
         if self
             .tx
             .send(ToTui::PermissionRequest {
@@ -446,8 +453,19 @@ impl EventSink for TuiSink {
         }));
     }
 
-    fn live_output_sender(&self) -> Option<tokio::sync::mpsc::Sender<AgentEvent>> {
-        Some(self.live_tx.clone())
+    fn live_output_sender(&self) -> Option<crate::LiveOutputSender> {
+        let tx = self.tx.clone();
+        let slots = self.live_slots.clone();
+        Some(Arc::new(move |event| {
+            // Use the same ordered queue as tool-start/result and provider
+            // output, but keep best-effort backend output bounded.
+            if let Ok(permit) = slots.clone().try_acquire_owned() {
+                let _ = tx.send(ToTui::LiveDelta {
+                    event,
+                    _permit: permit,
+                });
+            }
+        }))
     }
 
     fn request_local_auth_secret_async<'a>(
@@ -981,8 +999,8 @@ static SLASH_COMMANDS: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/undo",
-        args: "[--list|--apply|--prune|id]",
-        help: "preview or restore a checkpoint",
+        args: "[--diff [id]|--list|--apply|--prune|id]",
+        help: "preview or restore a checkpoint; --diff expands the preview",
     },
     SlashCmd {
         name: "/version",
@@ -7401,6 +7419,16 @@ fn push_table_blocks<'a>(
 fn markdown_text(body: &str, base_style: Style, max_total_width: u16) -> Text<'static> {
     let sanitized = sanitize_display_text(body);
     let options = MarkdownOptions::new(DextMarkdownStyleSheet);
+    if !has_table_marker(&sanitized)
+        && !sanitized
+            .lines()
+            .any(|line| fence_delimiter(line).is_some())
+    {
+        return clean_markdown_text(hide_plain_text_code_fence_lines(
+            text_to_static(from_str_with_options(&sanitized, &options)).style(base_style),
+        ));
+    }
+
     let parser = pulldown_cmark::Parser::new(&sanitized);
     let mut definitions = parser
         .reference_definitions()
@@ -7449,16 +7477,6 @@ fn markdown_text(body: &str, base_style: Style, max_total_width: u16) -> Text<'s
             _ => {}
         }
     }
-    if !has_table_marker(&sanitized)
-        && !sanitized
-            .lines()
-            .any(|line| fence_delimiter(line).is_some())
-    {
-        return clean_markdown_text(hide_plain_text_code_fence_lines(
-            text_to_static(from_str_with_options(&sanitized, &options)).style(base_style),
-        ));
-    }
-
     let raw_lines: Vec<&str> = sanitized.lines().collect();
     let mut blocks: Vec<EitherBlock> = Vec::new();
     let mut markdown_start = 0usize;
@@ -10965,8 +10983,19 @@ fn render_local_auth_overlay(frame: &mut ratatui::Frame, state: &TuiState, area:
     render_widget_safe(frame, widget, rect);
 }
 
+fn apply_tui_shutdown_message(state: &mut TuiState, msg: ToTui) {
+    match msg {
+        ToTui::Event(event) | ToTui::LiveDelta { event, .. } => state.apply_event(event),
+        ToTui::PermissionRequest { responder, .. } => {
+            let _ = responder.try_send(Choice::Deny);
+        }
+        _ => {}
+    }
+}
+
 fn apply_tui_message(state: &mut TuiState, msg: ToTui) {
     match msg {
+        ToTui::LiveDelta { event, .. } => state.apply_event(event),
         ToTui::Event(ev) => state.apply_event(ev),
         ToTui::PermissionRequest {
             name,
@@ -11106,24 +11135,59 @@ fn apply_tui_message(state: &mut TuiState, msg: ToTui) {
     }
 }
 
-fn drain_live_output_events(
-    state: &mut TuiState,
-    live_rx: &mut tokio::sync::mpsc::Receiver<AgentEvent>,
-    first: Option<AgentEvent>,
-) {
-    let mut applied = 0usize;
-    if let Some(event) = first {
-        state.apply_event(event);
-        applied = 1;
-    }
-    while applied < LIVE_OUTPUT_DRAIN_BATCH {
-        match live_rx.try_recv() {
-            Ok(event) => {
-                state.apply_event(event);
-                applied = applied.saturating_add(1);
+#[derive(Default)]
+struct StreamBurst {
+    events: Vec<AgentEvent>,
+    bytes: usize,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl StreamBurst {
+    // True means the caller should render. Only the three delta variants can
+    // defer rendering; every other UI message is an immediate boundary.
+    fn receive(&mut self, state: &mut TuiState, msg: ToTui, now: tokio::time::Instant) -> bool {
+        let event = match msg {
+            ToTui::Event(
+                event @ (AgentEvent::TextDelta(_)
+                | AgentEvent::ThinkingDelta(_)
+                | AgentEvent::ToolOutputDelta { .. }),
+            )
+            | ToTui::LiveDelta { event, .. } => event,
+            other => {
+                self.flush(state);
+                apply_tui_message(state, other);
+                return true;
             }
-            Err(_) => break,
+        };
+        let size = match &event {
+            AgentEvent::TextDelta(text)
+            | AgentEvent::ThinkingDelta(text)
+            | AgentEvent::ToolOutputDelta { text, .. } => text.len(),
+            _ => {
+                self.flush(state);
+                state.apply_event(event);
+                return true;
+            }
+        };
+        self.bytes = self.bytes.saturating_add(size);
+        self.events.push(event);
+        let deadline = *self.deadline.get_or_insert(now + STREAM_BURST_INTERVAL);
+        if now >= deadline
+            || self.events.len() >= STREAM_BURST_EVENT_CAP
+            || self.bytes >= STREAM_BURST_BYTE_CAP
+        {
+            self.flush(state);
+            return true;
         }
+        false
+    }
+
+    fn flush(&mut self, state: &mut TuiState) {
+        for event in self.events.drain(..) {
+            state.apply_event(event);
+        }
+        self.deadline = None;
+        self.bytes = 0;
     }
 }
 
@@ -12927,7 +12991,6 @@ struct BackendViewerIo<'a> {
 
 async fn run_backend_viewer(
     state: &mut TuiState,
-    live_rx: &mut tokio::sync::mpsc::Receiver<AgentEvent>,
     ev_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ToTui>,
     key_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
     channels: BackendViewerIo<'_>,
@@ -12938,9 +13001,11 @@ async fn run_backend_viewer(
     terminal.clear()?;
     let tick = Duration::from_millis(80);
     let mut last_tick = Instant::now();
+    let mut burst = StreamBurst::default();
+    let mut draw_next = true;
 
     while state.backend_viewer_open && !state.quit {
-        if terminal_has_render_area(&terminal)? {
+        if draw_next && terminal_has_render_area(&terminal)? {
             terminal.draw(|f| render_backend_viewer(f, state))?;
             state.frame_count = state.frame_count.wrapping_add(1);
         }
@@ -12948,39 +13013,45 @@ async fn run_backend_viewer(
             .checked_sub(last_tick.elapsed())
             .unwrap_or(Duration::ZERO);
 
+        let stream_deadline = burst.deadline;
+        draw_next = true;
         tokio::select! {
-            biased;
-            maybe_ev = ev_rx.recv() => {
-                if let Some(msg) = maybe_ev {
-                    apply_tui_message(state, msg);
+            key = key_rx.recv() => {
+                let Some(ev) = key else {
+                    state.quit = true;
+                    break;
+                };
+                match ev {
+                    Event::Key(k) => handle_key(
+                        state,
+                        k,
+                        channels.agent_input,
+                        channels.runtime_control_input,
+                        channels.steering_input,
+                        channels.interrupt,
+                    ),
+                    Event::Mouse(mouse) => handle_mouse(state, mouse),
+                    Event::Paste(pasted) => handle_paste(state, pasted),
+                    _ => {}
                 }
             }
-            maybe_key = key_rx.recv() => {
-                if let Some(ev) = maybe_key {
-                    match ev {
-                        Event::Key(k) => handle_key(
-                            state,
-                            k,
-                            channels.agent_input,
-                            channels.runtime_control_input,
-                            channels.steering_input,
-                            channels.interrupt,
-                        ),
-                        Event::Mouse(mouse) => handle_mouse(state, mouse),
-                        Event::Paste(pasted) => handle_paste(state, pasted),
-                        _ => {}
-                    }
-                }
-            }
-            maybe_live = live_rx.recv() => {
-                drain_live_output_events(state, live_rx, maybe_live);
+            _ = tokio::time::sleep_until(stream_deadline.unwrap_or_else(tokio::time::Instant::now)), if stream_deadline.is_some() => {
+                burst.flush(state);
             }
             _ = tokio::time::sleep(timeout) => {
                 last_tick = Instant::now();
             }
+            maybe_ev = ev_rx.recv() => {
+                let Some(msg) = maybe_ev else {
+                    state.quit = true;
+                    break;
+                };
+                draw_next = burst.receive(state, msg, tokio::time::Instant::now());
+            }
         }
     }
 
+    burst.flush(state);
     let _ = terminal.clear();
     Ok(())
 }
@@ -13018,8 +13089,6 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
         },
     )?;
 
-    let (live_tx, mut live_rx) =
-        tokio::sync::mpsc::channel::<AgentEvent>(crate::LIVE_OUTPUT_EVENT_QUEUE_CAP);
     let (in_tx, mut in_rx) = tokio::sync::mpsc::unbounded_channel::<FromTui>();
     let (key_tx, mut key_rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
     let git_probe_root = agent.sandbox_root.clone();
@@ -13053,7 +13122,7 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
     let interrupt = agent.interrupt.clone();
     agent.set_sink(Box::new(TuiSink {
         tx: ev_tx.clone(),
-        live_tx,
+        live_slots: Arc::new(tokio::sync::Semaphore::new(LIVE_OUTPUT_QUEUE_CAP)),
     }));
     agent.pretty = false;
     agent.silent = false;
@@ -13065,11 +13134,20 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
             if key_kill_rx.try_recv().is_ok() {
                 break;
             }
-            if cterm_event::poll(Duration::from_millis(80)).unwrap_or(false)
-                && let Ok(ev) = cterm_event::read()
-                && key_tx.send(ev).is_err()
-            {
-                break;
+            match cterm_event::poll(Duration::from_millis(80)) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+            match cterm_event::read() {
+                Ok(ev) => {
+                    if key_tx.send(ev).is_err() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
     });
@@ -13365,6 +13443,8 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
 
     let tick = Duration::from_millis(80);
     let mut last_tick = Instant::now();
+    let mut burst = StreamBurst::default();
+    let mut draw_next = true;
 
     while !state.quit {
         if let Some(picker) = state.path_picker.as_mut()
@@ -13391,10 +13471,10 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
             });
         }
         if state.backend_viewer_open {
+            burst.flush(&mut state);
             Backend::flush(terminal.backend_mut())?;
             run_backend_viewer(
                 &mut state,
-                &mut live_rx,
                 &mut ev_rx,
                 &mut key_rx,
                 BackendViewerIo {
@@ -13405,6 +13485,7 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
                 },
             )
             .await?;
+            draw_next = true;
             continue;
         }
 
@@ -13421,7 +13502,7 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
                 });
             });
         }
-        if terminal_has_render_area(&terminal)? {
+        if draw_next && terminal_has_render_area(&terminal)? {
             let width = current_transcript_pane_width(&mut terminal, &state)?;
             state.set_answer_width(width);
             state.seal_answer_progress(false);
@@ -13455,41 +13536,44 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
             .checked_sub(last_tick.elapsed())
             .unwrap_or(Duration::ZERO);
 
+        let stream_deadline = burst.deadline;
+        draw_next = true;
         tokio::select! {
-            biased;
-            maybe_ev = ev_rx.recv() => {
-                if let Some(msg) = maybe_ev {
-                    apply_tui_message(&mut state, msg);
+            key = key_rx.recv() => {
+                let Some(ev) = key else { break };
+                match ev {
+                    Event::Key(k) => handle_key(
+                        &mut state,
+                        k,
+                        &in_tx,
+                        &direct_runtime_control_tx,
+                        &direct_steer_tx,
+                        &interrupt,
+                    ),
+                    Event::Mouse(mouse) => handle_mouse(&mut state, mouse),
+                    Event::Paste(pasted) => handle_paste(&mut state, pasted),
+                    _ => {}
                 }
             }
-            maybe_key = key_rx.recv() => {
-                if let Some(ev) = maybe_key {
-                    match ev {
-                        Event::Key(k) => handle_key(
-                            &mut state,
-                            k,
-                            &in_tx,
-                            &direct_runtime_control_tx,
-                            &direct_steer_tx,
-                            &interrupt,
-                        ),
-                        Event::Mouse(mouse) => handle_mouse(&mut state, mouse),
-                        Event::Paste(pasted) => handle_paste(&mut state, pasted),
-                        _ => {}
-                    }
-                }
-            }
-            maybe_live = live_rx.recv() => {
-                drain_live_output_events(&mut state, &mut live_rx, maybe_live);
+            _ = tokio::time::sleep_until(stream_deadline.unwrap_or_else(tokio::time::Instant::now)), if stream_deadline.is_some() => {
+                burst.flush(&mut state);
             }
             _ = tokio::time::sleep(timeout) => {
                 last_tick = Instant::now();
             }
+            maybe_ev = ev_rx.recv() => {
+                let Some(msg) = maybe_ev else { break };
+                draw_next = burst.receive(&mut state, msg, tokio::time::Instant::now());
+            }
         }
     }
 
+    burst.flush(&mut state);
     interrupt.store(true, Ordering::SeqCst);
     state.close_resume_picker();
+    if let Some(pending) = state.pending_perm.take() {
+        let _ = pending.responder.try_send(Choice::Deny);
+    }
     cancel_local_auth_secret(&mut state);
     state.clear_login_input();
 
@@ -13506,28 +13590,26 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
     let mut handle = handle;
     let graceful = tokio::time::timeout(Duration::from_secs(2), async {
         let _ = bridge.await;
-        tokio::select! {
-            _ = &mut handle => {}
-            _ = tokio::time::sleep(Duration::from_millis(800)) => {
-                handle.abort();
-                let _ = handle.await;
+        let deadline = tokio::time::sleep(Duration::from_millis(800));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut handle => break,
+                _ = &mut deadline => return false,
+                Some(msg) = ev_rx.recv() => apply_tui_shutdown_message(&mut state, msg),
             }
         }
+        true
     })
     .await;
-    if graceful.is_err() {
-        // timeout fired; handle was consumed by the async block so we
-        // can't abort it here, but the process is exiting anyway.
+    if !matches!(graceful, Ok(true)) {
+        handle.abort();
     }
 
-    // Drain remaining events quickly so final output renders
-    while let Ok(ev) = live_rx.try_recv() {
-        state.apply_event(ev);
-    }
-    while let Ok(ev) = ev_rx.try_recv() {
-        if let ToTui::Event(e) = ev {
-            state.apply_event(e);
-        }
+    // Stop producers before draining so noisy workers cannot extend shutdown.
+    ev_rx.close();
+    while let Ok(msg) = ev_rx.try_recv() {
+        apply_tui_shutdown_message(&mut state, msg);
     }
     if terminal_has_render_area(&terminal).unwrap_or(false) {
         if let Ok(width) = current_transcript_pane_width(&mut terminal, &state) {
@@ -20059,6 +20141,28 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_denies_queued_permission_before_agent_starts_waiting() {
+        let mut state = TuiState::new(
+            "test-model".to_string(),
+            model_context_window("test-model"),
+            ".".to_string(),
+            ApprovalProfile::Ask,
+            ThinkingEffort::Medium,
+        );
+        let (responder, reply) = std::sync::mpsc::sync_channel(1);
+        apply_tui_shutdown_message(
+            &mut state,
+            ToTui::PermissionRequest {
+                name: "bash".to_string(),
+                input: serde_json::json!({"command": "echo fixture"}),
+                responder,
+            },
+        );
+        assert!(matches!(reply.try_recv(), Ok(Choice::Deny)));
+        assert!(state.pending_perm.is_none());
+    }
+
+    #[test]
     fn replacing_pending_permission_denies_previous_request() {
         let mut state = TuiState::new(
             "test-model".to_string(),
@@ -22669,6 +22773,7 @@ mod tests {
             cache_create: 0,
             cache_read: 40_000,
             cost_usd: None,
+            unpriced_cost_usd: 0.0,
         };
         let session = Usage {
             input: 828_300,
@@ -22676,6 +22781,7 @@ mod tests {
             cache_create: 0,
             cache_read: 40_000,
             cost_usd: None,
+            unpriced_cost_usd: 0.0,
         };
 
         state.apply_event(AgentEvent::UsageUpdate { turn, session });
@@ -22711,6 +22817,7 @@ mod tests {
             cache_create: 0,
             cache_read: 60_000,
             cost_usd: None,
+            unpriced_cost_usd: 0.0,
         };
         for _ in 0..10 {
             session.add(per_iter);
@@ -22739,6 +22846,7 @@ mod tests {
             cache_create: 0,
             cache_read: 268_000,
             cost_usd: None,
+            unpriced_cost_usd: 0.0,
         };
         let line = status_detail_spans(&state)
             .into_iter()
@@ -22755,6 +22863,7 @@ mod tests {
             cache_create: 0,
             cache_read: 0,
             cost_usd: None,
+            unpriced_cost_usd: 0.0,
         };
         let line = status_detail_spans(&state)
             .into_iter()
@@ -22782,6 +22891,7 @@ mod tests {
             cache_create: 12_000,
             cache_read: 40_000,
             cost_usd: None,
+            unpriced_cost_usd: 0.0,
         };
         state.apply_event(AgentEvent::UsageUpdate {
             turn,
@@ -23735,8 +23845,10 @@ mod tests {
     #[tokio::test]
     async fn local_auth_async_submit_reaches_waiter_without_echo() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let (live_tx, _live_rx) = tokio::sync::mpsc::channel(1);
-        let mut sink = TuiSink { tx, live_tx };
+        let mut sink = TuiSink {
+            tx,
+            live_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
         let ui = std::thread::spawn(move || {
             let mut state = TuiState::new(
                 "glm-5.1".to_string(),
@@ -23764,8 +23876,10 @@ mod tests {
     #[tokio::test]
     async fn local_auth_async_timeout_closes_overlay_and_clears_input() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let (live_tx, _live_rx) = tokio::sync::mpsc::channel(1);
-        let mut sink = TuiSink { tx, live_tx };
+        let mut sink = TuiSink {
+            tx,
+            live_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
         let mut state = TuiState::new(
             "glm-5.1".to_string(),
             model_context_window("glm-5.1"),
@@ -23794,8 +23908,10 @@ mod tests {
     async fn local_auth_closed_tui_cancels_without_desktop_fallback() {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(rx);
-        let (live_tx, _live_rx) = tokio::sync::mpsc::channel(1);
-        let mut sink = TuiSink { tx, live_tx };
+        let mut sink = TuiSink {
+            tx,
+            live_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
         assert!(matches!(
             sink.request_local_auth_secret_async("bash", "sudo auth")
                 .await,
@@ -25878,5 +25994,76 @@ mod tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert_eq!(lines[0], "abcd⚠️");
         assert_eq!(lines[1], "ef");
+    }
+
+    #[test]
+    fn stream_burst_paces_only_deltas_and_flushes_before_completion() {
+        let mut state = TuiState::new(
+            "test-model".into(),
+            model_context_window("test-model"),
+            ".".into(),
+            ApprovalProfile::Ask,
+            ThinkingEffort::Medium,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut sink = TuiSink {
+            tx,
+            live_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        };
+        let live = sink.live_output_sender().unwrap();
+        let mut burst = StreamBurst::default();
+        let start = tokio::time::Instant::now();
+        let tool_delta = |text: &str| AgentEvent::ToolOutputDelta {
+            call_id: "job".into(),
+            name: "bash".into(),
+            stream: "stdout".into(),
+            text: text.into(),
+        };
+        sink.emit(AgentEvent::ToolCallStart {
+            call_id: "job".into(),
+            name: "bash".into(),
+            summary: "run job".into(),
+        });
+        live(tool_delta("first "));
+        sink.emit(AgentEvent::ThinkingDelta("thinking".into()));
+        live(tool_delta("second\n"));
+        sink.emit(AgentEvent::TextDelta("answer".into()));
+        sink.emit(AgentEvent::ToolCallResult {
+            call_id: "job".into(),
+            name: "bash".into(),
+            ok: true,
+            preview: "done".into(),
+            content: "done".into(),
+        });
+        assert!(burst.receive(&mut state, rx.try_recv().unwrap(), start));
+        for i in 0..4 {
+            assert!(!burst.receive(
+                &mut state,
+                rx.try_recv().unwrap(),
+                start + Duration::from_millis(i)
+            ));
+            assert_eq!(burst.deadline, Some(start + STREAM_BURST_INTERVAL));
+        }
+        assert!(state.streaming_text.is_empty());
+        assert!(burst.receive(
+            &mut state,
+            rx.try_recv().unwrap(),
+            start + Duration::from_millis(5)
+        ));
+        let output = state.backend_outputs.back().unwrap();
+        assert!(output.text.contains("first second"));
+        assert!(!output.running);
+        assert!(burst.deadline.is_none());
+        assert!(!burst.receive(
+            &mut state,
+            ToTui::Event(AgentEvent::TextDelta("a".into())),
+            start
+        ));
+        assert!(burst.receive(
+            &mut state,
+            ToTui::Event(AgentEvent::TextDelta("b".into())),
+            start + STREAM_BURST_INTERVAL
+        ));
+        assert!(state.streaming_text.ends_with("ab"));
     }
 }

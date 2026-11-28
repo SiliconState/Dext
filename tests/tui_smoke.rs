@@ -33,18 +33,6 @@ fn tui_smoke_launches_narrow_and_wide_terminals() {
 fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    struct TestChild {
-        child: Child,
-        pty: Pty,
-    }
-    impl Drop for TestChild {
-        fn drop(&mut self) {
-            if !matches!(self.child.try_wait(), Ok(Some(_))) {
-                terminate_child(&mut self.pty, &mut self.child);
-            }
-        }
-    }
-
     let temp = TempDir::new("dext-tui-checkpoint-warnings").expect("temp dir");
     let sandbox = temp.path().join("sandbox");
     let dext_home = temp.path().join("dext-home");
@@ -91,6 +79,7 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
                 }
                 Err(error) => panic!("mock accept: {error}"),
             };
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_write_timeout(Some(Duration::from_secs(2)))
                 .expect("bound mock response writes");
@@ -121,8 +110,8 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
         }
         assert_eq!(completed, 2, "mock tool round did not finish");
     });
-    let pty = Pty::open(TUI_COLS, TUI_ROWS).expect("pty");
-    let child = spawn_dext_with_env(
+    let mut pty = Pty::open(TUI_COLS, TUI_ROWS).expect("pty");
+    let mut child = spawn_dext_with_env(
         &pty,
         &sandbox,
         &dext_home,
@@ -136,9 +125,12 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
         ],
     )
     .expect("spawn dext");
-    let mut fixture = TestChild { child, pty };
-    let TestChild { child, pty } = &mut fixture;
-    assert_visible(pty, child, "Type a request", Duration::from_secs(5));
+    assert_visible(
+        &mut pty,
+        &mut child,
+        "Type a request",
+        Duration::from_secs(5),
+    );
 
     let checkpoints = sandbox.join(".dext/checkpoints");
     fs::create_dir_all(&checkpoints).unwrap();
@@ -156,8 +148,8 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
     fs::write(&orphan, "orphaned swap").unwrap();
     pty.write_all_retry(b"Save result.txt\r").unwrap();
     assert_visible(
-        pty,
-        child,
+        &mut pty,
+        &mut child,
         "Checkpoint fixture ready",
         Duration::from_secs(5),
     );
@@ -165,8 +157,8 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
     pty.write_all_retry(b"\x1b[200~/compact 17\x1b[201~")
         .unwrap();
     assert_visible_since(
-        pty,
-        child,
+        &mut pty,
+        &mut child,
         draft_start,
         "/compact 17",
         Duration::from_secs(5),
@@ -174,12 +166,18 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
     let warning_start = pty.capture.len();
     release_tx.send(()).unwrap();
     assert_visible(
-        pty,
-        child,
+        &mut pty,
+        &mut child,
         "fixture completed successfully",
         Duration::from_secs(10),
     );
-    assert_visible_since(pty, child, warning_start, "1 tool", Duration::from_secs(5));
+    assert_visible_since(
+        &mut pty,
+        &mut child,
+        warning_start,
+        "1 tool",
+        Duration::from_secs(5),
+    );
     let output = strip_ansi(&String::from_utf8_lossy(&pty.capture[warning_start..]));
     assert!(
         output.contains("⚠ [checkpoint] repaired checkpoint manifest mode"),
@@ -203,32 +201,32 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
     );
 
     let replay_start = pty.capture.len();
-    pty.resize(child, TUI_NARROW_COLS, TUI_ROWS).unwrap();
+    pty.resize(&child, TUI_NARROW_COLS, TUI_ROWS).unwrap();
     assert_visible_since(
-        pty,
-        child,
+        &mut pty,
+        &mut child,
         replay_start,
         "retention warning",
         Duration::from_secs(5),
     );
     assert_visible_since(
-        pty,
-        child,
+        &mut pty,
+        &mut child,
         replay_start,
         "skipped 1 unreadable manifest entry",
         Duration::from_secs(5),
     );
     assert_visible_since(
-        pty,
-        child,
+        &mut pty,
+        &mut child,
         replay_start,
         "/compact 17",
         Duration::from_secs(5),
     );
     pty.write_all_retry(b"%\r").unwrap();
     assert_visible(
-        pty,
-        child,
+        &mut pty,
+        &mut child,
         "compact threshold set to 17%",
         Duration::from_secs(5),
     );
@@ -236,8 +234,8 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
     fs::write(sandbox.join("hooks.json"), "{ malformed").unwrap();
     pty.write_all_retry(b"/hooks reload\r").unwrap();
     assert_visible_since(
-        pty,
-        child,
+        &mut pty,
+        &mut child,
         hooks_start,
         "hooks reloaded",
         Duration::from_secs(5),
@@ -249,7 +247,7 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
     );
     pty.write_all_retry(b"\x04").unwrap();
     assert!(
-        wait_for_exit(child, Duration::from_secs(5), pty)
+        wait_for_exit(&mut child, Duration::from_secs(5), &mut pty)
             .unwrap()
             .success()
     );
@@ -1664,7 +1662,39 @@ fn serve_mock_openai_request(
     true
 }
 
-fn spawn_dext(pty: &Pty, sandbox: &Path, dext_home: &Path, home: &Path) -> io::Result<Child> {
+struct TestChild(Child);
+
+impl std::ops::Deref for TestChild {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for TestChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for TestChild {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        // Panic cleanup does not depend on a working terminal reader.
+        unsafe {
+            libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL);
+        }
+        let _ = self.0.kill();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && matches!(self.0.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn spawn_dext(pty: &Pty, sandbox: &Path, dext_home: &Path, home: &Path) -> io::Result<TestChild> {
     spawn_dext_with_env(pty, sandbox, dext_home, home, &[])
 }
 
@@ -1674,7 +1704,7 @@ fn spawn_dext_with_env(
     dext_home: &Path,
     home: &Path,
     extra_env: &[(&str, &str)],
-) -> io::Result<Child> {
+) -> io::Result<TestChild> {
     spawn_dext_configured(pty, sandbox, dext_home, home, extra_env, false)
 }
 
@@ -1685,7 +1715,7 @@ fn spawn_dext_configured(
     home: &Path,
     extra_env: &[(&str, &str)],
     persistent: bool,
-) -> io::Result<Child> {
+) -> io::Result<TestChild> {
     let stdin = unsafe { File::from_raw_fd(dup_fd(pty.slave_file())?) };
     let stdout = unsafe { File::from_raw_fd(dup_fd(pty.slave_file())?) };
     let stderr = unsafe { File::from_raw_fd(dup_fd(pty.slave_file())?) };
@@ -1733,7 +1763,7 @@ fn spawn_dext_configured(
         });
     }
 
-    cmd.spawn()
+    cmd.spawn().map(TestChild)
 }
 
 fn terminate_child(pty: &mut Pty, child: &mut Child) {
@@ -2195,6 +2225,7 @@ struct Pty {
     slave: File,
     capture: Vec<u8>,
     dsr_queries: usize,
+    dsr_scan_pos: usize,
 }
 
 impl Pty {
@@ -2248,6 +2279,7 @@ impl Pty {
             slave,
             capture: Vec::new(),
             dsr_queries: 0,
+            dsr_scan_pos: 0,
         })
     }
 
@@ -2366,19 +2398,15 @@ impl Pty {
 
     fn answer_cursor_position_queries(&mut self) -> io::Result<()> {
         let query = b"\x1b[6n";
-        let mut cleaned = Vec::with_capacity(self.capture.len());
         let mut replies = 0usize;
-        let mut i = 0usize;
-        while i < self.capture.len() {
-            if self.capture[i..].starts_with(query) {
+        while self.capture.len().saturating_sub(self.dsr_scan_pos) >= query.len() {
+            if self.capture[self.dsr_scan_pos..].starts_with(query) {
                 replies += 1;
-                i += query.len();
+                self.dsr_scan_pos += query.len();
             } else {
-                cleaned.push(self.capture[i]);
-                i += 1;
+                self.dsr_scan_pos += 1;
             }
         }
-        self.capture = cleaned;
         self.dsr_queries = self.dsr_queries.saturating_add(replies);
         for _ in 0..replies {
             self.write_all_retry(b"\x1b[1;1R")?;

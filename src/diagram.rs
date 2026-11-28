@@ -246,6 +246,28 @@ fn label_width(text: &str) -> Result<usize, DiagramError> {
     }
 }
 
+fn edge_label_end(body: &str, marker: &str) -> Result<usize, DiagramError> {
+    let mut quoted = false;
+    for (i, ch) in body.char_indices() {
+        if ch == '"' {
+            quoted = !quoted;
+        } else if !quoted {
+            let tail = &body[i..];
+            if tail.starts_with(marker) {
+                return Ok(i);
+            }
+            if marker != "|"
+                && ["-->", "---", "-.->", "-.-", "<-->", "<-.->", "-- ", "-. "]
+                    .iter()
+                    .any(|arrow| tail.starts_with(arrow))
+            {
+                break;
+            }
+        }
+    }
+    Err(DiagramError::Unsupported)
+}
+
 fn label(text: &str) -> Result<String, DiagramError> {
     let trimmed = text.trim();
     let text = if trimmed.starts_with('"') {
@@ -499,18 +521,14 @@ impl Graph {
                 }
             }
             if arrow.is_none() {
-                if let Some(body) = rest
-                    .strip_prefix("-- ")
-                    .and_then(|body| body.split_once(" -->"))
-                {
-                    edge_label = label(body.0)?;
-                    arrow = Some((body.1.trim_start(), true, false, false));
-                } else if let Some(body) = rest
-                    .strip_prefix("-. ")
-                    .and_then(|body| body.split_once(" .->"))
-                {
-                    edge_label = label(body.0)?;
-                    arrow = Some((body.1.trim_start(), true, false, true));
+                for (prefix, marker, dashed) in [("-- ", " -->", false), ("-. ", " .->", true)] {
+                    if let Some(body) = rest.strip_prefix(prefix) {
+                        let end = edge_label_end(body, marker)?;
+                        edge_label = label(&body[..end])?;
+                        arrow =
+                            Some((body[end + marker.len()..].trim_start(), true, false, dashed));
+                        break;
+                    }
                 }
             }
             let (mut tail, directed, both, dashed) = arrow.ok_or(DiagramError::Unsupported)?;
@@ -518,7 +536,7 @@ impl Graph {
                 if !edge_label.is_empty() {
                     return Err(DiagramError::Unsupported);
                 }
-                let end = body.find('|').ok_or(DiagramError::Unsupported)?;
+                let end = edge_label_end(body, "|")?;
                 edge_label = label(&body[..end])?;
                 tail = body[end + 1..].trim_start();
             }
@@ -1057,7 +1075,7 @@ impl Graph {
             }
             if level < levels {
                 starts[level] = cursor;
-                cursor += node_height;
+                cursor += node_height + usize::from(!gaps[level + 1].is_empty());
             }
         }
         let height = cursor;
@@ -2065,6 +2083,19 @@ mod tests {
         );
         assert!(rendered.contains("研究; notes"));
         assert!(rendered.contains("reviewed"));
+    }
+
+    #[test]
+    fn chained_edges_keep_quoted_pipes_and_reject_ambiguous_arrows() {
+        let rendered = plain("flowchart TD; A -->|\"x|y\"| B <--> C", 100);
+        assert!(rendered.contains("x|y"), "{rendered}");
+        assert_eq!(rendered.matches(['▼', '▲']).count(), 3, "{rendered}");
+        for edge in ["A -- ok --- B --> C", "A -. ok -.- B .-> C"] {
+            assert_eq!(
+                render(&format!("flowchart TD; {edge}"), 100),
+                Err(DiagramError::Unsupported)
+            );
+        }
     }
 
     #[test]

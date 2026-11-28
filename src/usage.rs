@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::provider::{
     ApiProvider, ModelPricing, is_claude_fable_5_1_model, is_claude_fable_5_2_model,
     is_claude_haiku_5_5_model, is_claude_opus_5_5_model, is_claude_sonnet_5_5_model,
+    model_has_family_fragment,
 };
 use crate::{anthropic_prompt_cache_supported, canonical_provider_id, is_openai_responses_model};
 
@@ -28,25 +29,30 @@ pub(crate) struct Usage {
     pub(crate) cache_read: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_zero_cost")]
+    pub(crate) unpriced_cost_usd: f64,
+}
+
+fn is_zero_cost(cost: &f64) -> bool {
+    *cost == 0.0
 }
 
 impl Usage {
     pub(crate) fn add(&mut self, o: Usage) {
-        let lhs_cost = self.cost_usd;
-        let rhs_cost = o.cost_usd;
-        let lhs_tokens = self.total_tokens();
-        let rhs_tokens = o.total_tokens();
+        let known = match (self.cost_usd, o.cost_usd) {
+            (Some(lhs), Some(rhs)) => Some(lhs + rhs).filter(|cost| cost.is_finite()),
+            (lhs, rhs) => lhs.or(rhs),
+        };
+        self.unpriced_cost_usd = if known.is_some() {
+            self.unpriced_estimate() + o.unpriced_estimate()
+        } else {
+            0.0
+        };
+        self.cost_usd = known;
         self.input = self.input.saturating_add(o.input);
         self.output = self.output.saturating_add(o.output);
         self.cache_create = self.cache_create.saturating_add(o.cache_create);
         self.cache_read = self.cache_read.saturating_add(o.cache_read);
-        self.cost_usd = match (lhs_cost, rhs_cost) {
-            (Some(a), Some(b)) => Some(a + b).filter(|cost| cost.is_finite()),
-            (Some(a), None) if rhs_tokens == 0 => Some(a),
-            (None, Some(b)) if lhs_tokens == 0 => Some(b),
-            (None, None) if lhs_tokens == 0 && rhs_tokens == 0 => None,
-            _ => None,
-        };
     }
 
     pub(crate) fn actual_input_tokens(&self) -> u64 {
@@ -76,11 +82,17 @@ impl Usage {
     pub(crate) fn is_valid(&self) -> bool {
         self.cost_usd
             .is_none_or(|cost| cost.is_finite() && cost >= 0.0)
+            && self.unpriced_cost_usd.is_finite()
+            && self.unpriced_cost_usd >= 0.0
     }
 
     pub(crate) fn estimated_cost_usd(&self) -> f64 {
-        if let Some(cost) = self.cost_usd {
-            return cost;
+        self.cost_usd.unwrap_or_default() + self.unpriced_estimate()
+    }
+
+    fn unpriced_estimate(&self) -> f64 {
+        if self.cost_usd.is_some() {
+            return self.unpriced_cost_usd;
         }
         let per_mtok = 1_000_000.0;
         (self.input as f64 / per_mtok) * DEFAULT_INPUT_USD_PER_MTOK
@@ -111,6 +123,7 @@ impl Usage {
             cache_create,
             cache_read,
             cost_usd: parse_usage_cost(v),
+            unpriced_cost_usd: 0.0,
         }
     }
 
@@ -150,6 +163,7 @@ impl Usage {
             cache_create,
             cache_read,
             cost_usd,
+            unpriced_cost_usd: 0.0,
         }
     }
 
@@ -163,6 +177,7 @@ impl Usage {
             cache_create: 0,
             cache_read,
             cost_usd: None,
+            unpriced_cost_usd: 0.0,
         })
     }
 
@@ -404,6 +419,7 @@ pub(crate) fn usage_with_current_pricing(
             pricing
         };
         usage.cost_usd = Some(pricing.estimate(usage));
+        usage.unpriced_cost_usd = 0.0;
     }
     usage
 }
@@ -484,31 +500,31 @@ pub(crate) fn anthropic_pricing(model: &str) -> Option<UsagePricing> {
         Some(UsagePricing::new(8.0, 40.0, 0.2, 10.0))
     } else if is_claude_fable_5_1_model(model) {
         Some(UsagePricing::new(10.0, 50.0, 0.25, 12.5))
-    } else if model.contains("fable") {
+    } else if model_has_family_fragment(model, &["fable"]) {
         Some(UsagePricing::new(10.0, 50.0, 1.0, 12.5))
     } else if is_claude_opus_5_5_model(model) {
         Some(UsagePricing::new(4.0, 20.0, 0.2, 5.0))
-    } else if [
-        "opus-5", "opus5", "opus-4-5", "opus-4.5", "opus-4-6", "opus-4.6", "opus-4-7", "opus-4.7",
-        "opus-4-8", "opus-4.8",
-    ]
-    .iter()
-    .any(|generation| model.contains(generation))
-    {
+    } else if model_has_family_fragment(
+        model,
+        &[
+            "opus-5", "opus5", "opus-4-5", "opus-4.5", "opus-4-6", "opus-4.6", "opus-4-7",
+            "opus-4.7", "opus-4-8", "opus-4.8",
+        ],
+    ) {
         Some(UsagePricing::new(5.0, 25.0, 0.5, 6.25))
-    } else if model.contains("opus") {
+    } else if model_has_family_fragment(model, &["opus"]) {
         Some(UsagePricing::new(15.0, 75.0, 1.5, 18.75))
     } else if is_claude_sonnet_5_5_model(model) {
         Some(UsagePricing::new(2.0, 10.0, 0.1, 2.5))
     } else if is_claude_haiku_5_5_model(model) {
         Some(UsagePricing::new(0.1, 0.5, 0.01, 0.125))
-    } else if model.contains("sonnet-5") || model.contains("sonnet5") {
+    } else if model_has_family_fragment(model, &["sonnet-5", "sonnet5"]) {
         Some(UsagePricing::new(2.0, 10.0, 0.2, 2.5))
-    } else if model.contains("sonnet") {
+    } else if model_has_family_fragment(model, &["sonnet"]) {
         Some(UsagePricing::new(3.0, 15.0, 0.3, 3.75))
-    } else if model.contains("haiku-4-5") || model.contains("haiku-4.5") {
+    } else if model_has_family_fragment(model, &["haiku-4-5", "haiku-4.5"]) {
         Some(UsagePricing::new(1.0, 5.0, 0.1, 1.25))
-    } else if model.contains("haiku") {
+    } else if model_has_family_fragment(model, &["haiku"]) {
         Some(UsagePricing::new(0.8, 4.0, 0.08, 1.0))
     } else {
         None

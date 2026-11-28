@@ -208,7 +208,7 @@ fn read_file_bytes_with_limit(
     label: &str,
 ) -> std::result::Result<(Vec<u8>, std::fs::Metadata), String> {
     let metadata = std::fs::symlink_metadata(path).map_err(|error| format!("{error}"))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if !regular_session_metadata(&metadata) {
         return Err(format!(
             "{} is not a regular file; expected a regular non-symlink file",
             path.display()
@@ -225,11 +225,17 @@ fn read_file_bytes_with_limit(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let mut file = options.open(path).map_err(|error| format!("{error}"))?;
     let opened = file.metadata().map_err(|error| format!("{error}"))?;
-    if !opened.is_file() || opened.len() > max_bytes as u64 {
+    if !regular_session_metadata(&opened) || opened.len() > max_bytes as u64 {
         return Err(format!(
             "{} changed or exceeds the {label} {max_bytes} byte limit (input limit)",
             path.display()
@@ -393,8 +399,8 @@ pub(crate) fn latest_session_path(root: &Path) -> PathBuf {
 
 /// Outer `None` means the path is not a discoverable file; inner `None` means no timestamp.
 pub(crate) fn session_file_modified(path: &Path) -> Option<Option<std::time::SystemTime>> {
-    let meta = path.metadata().ok()?;
-    meta.is_file().then(|| meta.modified().ok())
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    regular_session_metadata(&meta).then(|| meta.modified().ok())
 }
 
 pub(crate) fn consider_latest_session(
@@ -452,12 +458,17 @@ pub(crate) fn session_todo_path(root: &Path, session_id: &str) -> PathBuf {
 }
 
 fn temp_swap_path(path: &Path) -> PathBuf {
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("state");
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    path.with_file_name(format!(".{name}.tmp-{}-{stamp}", std::process::id()))
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(
+        ".dext-swap-{}-{stamp}-{sequence}",
+        std::process::id()
+    ))
 }
 
 #[cfg(windows)]
@@ -520,38 +531,46 @@ fn atomic_write_bytes_with_mode(
     {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = temp_swap_path(path);
-    let write_result = (|| -> io::Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            if secret {
-                options.mode(0o600);
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = secret;
-
-        let mut file = options.open(&tmp)?;
-        #[cfg(unix)]
-        if secret {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(data)?;
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions.clone())?;
-        }
-        file.sync_all()?;
-        drop(file);
-        replace_file_atomically(&tmp, path)
-    })();
-    if write_result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if secret {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    write_result
+    #[cfg(not(unix))]
+    let _ = secret;
+    for _ in 0..16 {
+        let tmp = temp_swap_path(path);
+        let mut file = match options.open(&tmp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let write_result = (move || -> io::Result<()> {
+            #[cfg(unix)]
+            if secret {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(data)?;
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions.clone())?;
+            }
+            file.sync_all()?;
+            drop(file);
+            Ok(())
+        })()
+        .and_then(|()| replace_file_atomically(&tmp, path));
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return write_result;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate session swap file",
+    ))
 }
 
 pub(crate) fn atomic_write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
@@ -1296,9 +1315,23 @@ pub(crate) fn render_limited_lines(
 
 pub(crate) const SESSION_HEADER_MAX_BYTES: usize = 256 * 1024;
 
+fn regular_session_metadata(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return false;
+        }
+    }
+    meta.is_file()
+}
+
 pub(crate) fn open_session_file(path: &Path) -> Result<std::fs::File> {
     let opening = || format!("opening session {}", path.display());
-    if !path.metadata().with_context(opening)?.is_file() {
+    if !regular_session_metadata(&std::fs::symlink_metadata(path).with_context(opening)?) {
         anyhow::bail!("session path is not a regular file: {}", path.display());
     }
     let mut options = std::fs::OpenOptions::new();
@@ -1307,10 +1340,16 @@ pub(crate) fn open_session_file(path: &Path) -> Result<std::fs::File> {
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         // A candidate may have been replaced by a FIFO since discovery.
-        options.custom_flags(libc::O_NONBLOCK);
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path).with_context(opening)?;
-    if !file.metadata().with_context(opening)?.is_file() {
+    if !regular_session_metadata(&file.metadata().with_context(opening)?) {
         anyhow::bail!("session path is not a regular file: {}", path.display());
     }
     Ok(file)

@@ -120,6 +120,7 @@ const BASH_UNTRACKED_SIDECAR_FILE_CAP: u64 = 8 * 1024 * 1024;
 const BASH_UNTRACKED_SIDECAR_TOTAL_CAP: u64 = 32 * 1024 * 1024;
 const SYMLINK_TARGET_CAP: usize = 16 * 1024;
 const BLOBS_DIR: &str = "blobs";
+const BLOB_CAPTURE_PREFIX: &str = ".capture-";
 
 fn random_checkpoint_nonce() -> Result<String, String> {
     let mut bytes = [0u8; 16];
@@ -137,15 +138,15 @@ struct UntrackedFiles {
     unsupported_paths: usize,
 }
 
-/// List untracked, not-ignored repo paths via porcelain status.
+/// Inventory only untracked, non-ignored paths, without refreshing tracked files.
 fn untracked_files(git_root: &Path) -> Result<UntrackedFiles, String> {
     let output = git_command(
         git_root,
-        &["status", "--porcelain", "-z", "--untracked-files=all"],
+        &["ls-files", "--others", "--exclude-standard", "-z"],
     )?;
     if !output.success() {
         return Err(format!(
-            "git status --porcelain -z --untracked-files=all: {}",
+            "git ls-files --others --exclude-standard: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
@@ -153,10 +154,11 @@ fn untracked_files(git_root: &Path) -> Result<UntrackedFiles, String> {
     let mut inventoried = 0usize;
     let mut truncated = false;
     let mut unsupported_paths = 0usize;
-    for record in output.stdout.split(|byte| *byte == 0) {
-        let Some(raw_path) = record.strip_prefix(b"?? ") else {
-            continue;
-        };
+    for raw_path in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+    {
         let path = match git_path_from_bytes(raw_path) {
             Ok(path) if path.starts_with(CHECKPOINTS_DIR) => continue,
             Ok(path) => path,
@@ -457,6 +459,10 @@ fn ensure_checkpoint_storage(git_root: &Path) -> Result<(), String> {
         &checkpoint_dir.join("operation.lock"),
         "checkpoint operation lock",
     )?;
+    assert_checkpoint_storage_untracked(git_root)
+}
+
+fn assert_checkpoint_storage_untracked(git_root: &Path) -> Result<(), String> {
     let tracked = run_git(git_root, &["ls-files", "--", CHECKPOINTS_DIR])?;
     if !tracked.trim().is_empty() {
         return Err(format!(
@@ -1284,8 +1290,6 @@ fn save_untracked_blob(
     executable: bool,
     cache: &mut UntrackedBlobCache,
 ) -> Result<(String, bool), String> {
-    use std::io::{Seek as _, SeekFrom};
-
     let blobs = checkpoint_blob_dir(git_root);
     ensure_private_dir(&blobs)?;
 
@@ -1322,89 +1326,77 @@ fn save_untracked_blob(
             absolute.display()
         ));
     }
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    let mut hashed = 0u64;
-    while hashed <= BASH_UNTRACKED_SIDECAR_FILE_CAP {
-        let read = source
-            .read(&mut buffer)
-            .map_err(|error| format!("hash untracked checkpoint file: {error}"))?;
-        if read == 0 {
-            break;
+    let temp = blobs.join(format!(
+        "{BLOB_CAPTURE_PREFIX}{}",
+        random_checkpoint_nonce()?
+    ));
+    let mut output = create_private_file(&temp)?;
+    let result = (move || -> Result<String, String> {
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let read = source
+                .read(&mut buffer)
+                .map_err(|error| format!("read untracked checkpoint file: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            copied += read as u64;
+            if copied > expected_size || copied > BASH_UNTRACKED_SIDECAR_FILE_CAP {
+                break;
+            }
+            output
+                .write_all(&buffer[..read])
+                .map_err(|error| format!("write checkpoint blob: {error}"))?;
+            hasher.update(&buffer[..read]);
         }
-        hasher.update(&buffer[..read]);
-        hashed = hashed.saturating_add(read as u64);
-    }
-    if hashed != expected_size || hashed > BASH_UNTRACKED_SIDECAR_FILE_CAP {
-        return Err(format!(
-            "untracked checkpoint file changed or exceeded its byte limit: {}",
-            absolute.display()
-        ));
-    }
-    let digest = hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let destination = blob_path(git_root, &digest);
-    match std::fs::symlink_metadata(&destination) {
-        Ok(metadata)
-            if safe_private_file_metadata(&metadata) && metadata.len() == expected_size =>
-        {
-            validate_private_blob(git_root, &digest, expected_size)?;
-            let blob_version = private_blob_metadata_version(git_root, &digest, expected_size)
-                .ok_or_else(|| format!("checkpoint blob is unsafe or corrupt: {digest}"))?;
-            cache.entries.insert(
-                relative.to_string(),
-                UntrackedBlobFingerprint {
-                    size: expected_size,
-                    source_version: source_version.clone(),
-                    blob_version,
-                    executable,
-                    digest: digest.clone(),
-                },
-            );
-            return Ok((digest, false));
-        }
-        Ok(_) => {
+        let after = source
+            .metadata()
+            .map_err(|error| format!("untracked checkpoint file metadata: {error}"))?;
+        if copied != expected_size || untracked_source_version(&after) != *source_version {
             return Err(format!(
-                "checkpoint blob is unsafe or corrupt: {}",
-                destination.display()
+                "untracked checkpoint file changed while capturing: {}",
+                absolute.display()
             ));
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("checkpoint blob metadata: {error}")),
-    }
-    source
-        .seek(SeekFrom::Start(0))
-        .map_err(|error| format!("rewind untracked checkpoint file: {error}"))?;
-    let mut output = create_private_file(&destination)?;
-    let copied = match std::io::copy(&mut source, &mut output) {
-        Ok(copied) => copied,
-        Err(error) => {
-            drop(output);
-            let _ = std::fs::remove_file(&destination);
-            return Err(format!("write checkpoint blob: {error}"));
+        let digest = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        output
+            .sync_all()
+            .map_err(|error| format!("sync checkpoint blob: {error}"))?;
+        Ok(digest)
+    })()
+    .and_then(|digest| {
+        let destination = blobs.join(&digest);
+        // Capture holds the checkpoint operation lock. Keep the blob single-link
+        // even if we crash at publication; a link-then-unlink would violate that invariant.
+        match std::fs::symlink_metadata(&destination) {
+            Ok(metadata) => {
+                if !safe_private_file_metadata(&metadata) || metadata.len() != expected_size {
+                    return Err(format!("checkpoint blob is unsafe or corrupt: {digest}"));
+                }
+                validate_private_blob(git_root, &digest, expected_size)?;
+                Ok((digest, false))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::rename(&temp, &destination)
+                    .map_err(|error| format!("publish checkpoint blob: {error}"))?;
+                #[cfg(unix)]
+                if let Err(error) = std::fs::File::open(&blobs).and_then(|dir| dir.sync_all()) {
+                    let _ = std::fs::remove_file(&destination);
+                    return Err(format!("sync checkpoint blob directory: {error}"));
+                }
+                Ok((digest, true))
+            }
+            Err(error) => Err(format!("checkpoint blob metadata: {error}")),
         }
-    };
-    if copied != expected_size {
-        drop(output);
-        let _ = std::fs::remove_file(&destination);
-        return Err(format!(
-            "untracked checkpoint file changed while copying: {}",
-            absolute.display()
-        ));
-    }
-    if let Err(error) = output.sync_all() {
-        drop(output);
-        let _ = std::fs::remove_file(&destination);
-        return Err(format!("sync checkpoint blob: {error}"));
-    }
-    drop(output);
-    if let Err(error) = validate_private_blob(git_root, &digest, expected_size) {
-        let _ = std::fs::remove_file(&destination);
-        return Err(error);
-    }
+    });
+    let _ = std::fs::remove_file(&temp);
+    let (digest, created) = result?;
     let blob_version = private_blob_metadata_version(git_root, &digest, expected_size)
         .ok_or_else(|| format!("checkpoint blob is unsafe or corrupt: {digest}"))?;
     cache.entries.insert(
@@ -1417,7 +1409,7 @@ fn save_untracked_blob(
             digest: digest.clone(),
         },
     );
-    Ok((digest, true))
+    Ok((digest, created))
 }
 
 fn save_bash_untracked_sidecars(
@@ -1860,13 +1852,24 @@ pub(crate) fn create_checkpoint_in_repo(
         untracked_capture_warning,
     };
 
-    if let Err(error) = append_manifest(git_root, &cp) {
-        let _ = run_git(git_root, &["update-ref", "-d", &cp.ref_name]);
-        let _ = std::fs::remove_dir_all(sidecar_dir(git_root, &cp.id));
-        remove_new_checkpoint_blobs(git_root, &new_untracked_blobs);
-        return Err(error);
-    }
-    match prune_checkpoint_refs(git_root, DEFAULT_PRUNE_KEEP, DEFAULT_PRUNE_MAX_AGE_HOURS) {
+    let (mut checkpoints, retired_refs) = match append_manifest(git_root, &cp) {
+        Ok(listing) => listing,
+        Err(error) => {
+            let _ = run_git(git_root, &["update-ref", "-d", &cp.ref_name]);
+            let _ = std::fs::remove_dir_all(sidecar_dir(git_root, &cp.id));
+            remove_new_checkpoint_blobs(git_root, &new_untracked_blobs);
+            return Err(error);
+        }
+    };
+    let position = checkpoints.partition_point(|old| old.created_at_ms > cp.created_at_ms);
+    checkpoints.insert(position, cp.clone());
+    match prune_listed_checkpoints(
+        git_root,
+        DEFAULT_PRUNE_KEEP,
+        DEFAULT_PRUNE_MAX_AGE_HOURS,
+        checkpoints,
+        retired_refs,
+    ) {
         Ok(outcome) => {
             for warning in outcome.warnings {
                 crate::events::runtime_warning(format!(
@@ -1882,57 +1885,18 @@ pub(crate) fn create_checkpoint_in_repo(
     Ok(Some(cp))
 }
 
-fn append_manifest(git_root: &Path, cp: &Checkpoint) -> Result<(), String> {
+type CheckpointListing = (Vec<Checkpoint>, Vec<(String, String)>);
+
+fn append_manifest(git_root: &Path, cp: &Checkpoint) -> Result<CheckpointListing, String> {
     ensure_checkpoint_storage(git_root)?;
     // Validate every existing row against the live ref namespace before adding a
     // new recovery point. The caller has already created `cp.ref_name`, but an
     // unmanifested ref is ignored here and removed by the caller if validation
     // fails. This keeps an OID-tampered old row from degrading into a retention
     // warning while a new write-risk tool is allowed to proceed.
-    let _ = list_checkpoints_in_repo(git_root, usize::MAX, false, None)?;
-    let dir = checkpoints_manifest_dir(git_root);
-    let manifest_path = dir.join("manifest.txt");
-    let mut content = match std::fs::symlink_metadata(&manifest_path) {
-        Ok(_) => read_checkpoint_file_with_limit(&manifest_path, CHECKPOINT_MANIFEST_MAX_BYTES)
-            .map_err(|error| format!("manifest read: {error}"))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(format!("checkpoint manifest metadata: {error}")),
-    };
-    if !content.is_empty() && !content.ends_with('\n') {
-        return Err("checkpoint manifest has an incomplete final line".to_string());
-    }
-    let mut ids = std::collections::HashSet::new();
-    let mut refs = std::collections::HashSet::new();
-    for (line_index, line) in content.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        // A row from a retired encoding is kept verbatim by this append, so it
-        // must not block a new checkpoint; its identity still participates in
-        // the uniqueness check.
-        let (id, ref_name) = match parse_manifest_line(line) {
-            Some(existing) => (existing.id, existing.ref_name),
-            None => {
-                let retired = retired_manifest_row(line).ok_or_else(|| {
-                    format!(
-                        "invalid checkpoint manifest entry at line {}",
-                        line_index + 1
-                    )
-                })?;
-                (retired.id.to_string(), retired.ref_name.to_string())
-            }
-        };
-        if !ids.insert(id) || !refs.insert(ref_name) {
-            return Err(format!(
-                "duplicate checkpoint metadata in manifest at line {}",
-                line_index + 1
-            ));
-        }
-    }
-    if ids.contains(&cp.id) || refs.contains(&cp.ref_name) {
-        return Err(format!("checkpoint already exists in manifest: {}", cp.id));
-    }
+    let manifest_path = checkpoints_manifest_dir(git_root).join("manifest.txt");
+    let mut content = read_manifest_text(&manifest_path, None)?;
+    let listing = parse_manifest_with_live_refs(git_root, &content, usize::MAX, false, Some(cp))?;
     content.push_str(&format_manifest_line(cp));
     content.push('\n');
     if content.len() as u64 > CHECKPOINT_MANIFEST_MAX_BYTES {
@@ -1941,7 +1905,8 @@ fn append_manifest(git_root: &Path, cp: &Checkpoint) -> Result<(), String> {
         ));
     }
     write_checkpoint_manifest_file(&manifest_path, content.as_bytes())
-        .map_err(|error| format!("manifest write: {error}"))
+        .map_err(|error| format!("manifest write: {error}"))?;
+    Ok(listing)
 }
 
 fn format_manifest_line(cp: &Checkpoint) -> String {
@@ -2183,19 +2148,36 @@ fn list_checkpoints_in_repo(
     limit: usize,
     tolerate_missing_refs: bool,
     manifest_max_bytes: Option<u64>,
-) -> Result<(Vec<Checkpoint>, Vec<String>), String> {
+) -> Result<CheckpointListing, String> {
     let manifest_path = checkpoints_manifest_dir(git_root).join("manifest.txt");
-    let content = match std::fs::symlink_metadata(&manifest_path) {
+    let content = read_manifest_text(&manifest_path, manifest_max_bytes)?;
+    parse_manifest_with_live_refs(git_root, &content, limit, tolerate_missing_refs, None)
+}
+
+fn read_manifest_text(
+    manifest_path: &Path,
+    manifest_max_bytes: Option<u64>,
+) -> Result<String, String> {
+    match std::fs::symlink_metadata(manifest_path) {
         Ok(_) => read_checkpoint_file_with_limit(
-            &manifest_path,
+            manifest_path,
             manifest_max_bytes
                 .unwrap_or(CHECKPOINT_MANIFEST_MAX_BYTES)
                 .min(CHECKPOINT_MANIFEST_MAX_BYTES),
         )
-        .map_err(|error| format!("read checkpoint manifest: {error}"))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(format!("checkpoint manifest metadata: {error}")),
-    };
+        .map_err(|error| format!("read checkpoint manifest: {error}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(format!("checkpoint manifest metadata: {error}")),
+    }
+}
+
+fn parse_manifest_with_live_refs(
+    git_root: &Path,
+    content: &str,
+    limit: usize,
+    tolerate_missing_refs: bool,
+    appended: Option<&Checkpoint>,
+) -> Result<CheckpointListing, String> {
     if !content.is_empty() && !content.ends_with('\n') {
         return Err("checkpoint manifest has an incomplete final line".to_string());
     }
@@ -2259,7 +2241,7 @@ fn list_checkpoints_in_repo(
                                 retired.ref_name
                             ));
                         }
-                        retired_refs.push(retired.ref_name.to_string());
+                        retired_refs.push((retired.ref_name.to_string(), retired.oid.to_string()));
                     }
                     unreadable.push(line_index + 1);
                     continue;
@@ -2293,6 +2275,21 @@ fn list_checkpoints_in_repo(
         } else if !tolerate_missing_refs {
             return Err(format!(
                 "checkpoint manifest references a missing ref: {}",
+                checkpoint.ref_name
+            ));
+        }
+    }
+    if let Some(checkpoint) = appended {
+        if !ids.insert(checkpoint.id.clone()) || !manifest_refs.insert(checkpoint.ref_name.clone())
+        {
+            return Err(format!(
+                "checkpoint already exists in manifest: {}",
+                checkpoint.id
+            ));
+        }
+        if existing_refs.get(&checkpoint.ref_name) != Some(&checkpoint.oid) {
+            return Err(format!(
+                "new checkpoint ref does not match its expected OID: {}",
                 checkpoint.ref_name
             ));
         }
@@ -2403,6 +2400,20 @@ pub(crate) fn inspect_checkpoints(
     }
     list_checkpoints_in_repo(&git_root, limit, false, Some(INSPECTION_MAX_BYTES))
         .map(|(checkpoints, _)| CheckpointInspection::Checkpoints(checkpoints))
+}
+
+pub(crate) fn list_checkpoints_read_only(
+    root: &Path,
+    limit: usize,
+) -> Result<Vec<Checkpoint>, String> {
+    let Some(git_root) = repo_root(root)? else {
+        return Ok(Vec::new());
+    };
+    if !checkpoint_storage_exists(&git_root)? {
+        return Ok(Vec::new());
+    }
+    assert_checkpoint_storage_untracked(&git_root)?;
+    list_checkpoints_in_repo(&git_root, limit, false, None).map(|(checkpoints, _)| checkpoints)
 }
 
 pub(crate) fn list_checkpoints(root: &Path, limit: usize) -> Result<Vec<Checkpoint>, String> {
@@ -2556,7 +2567,12 @@ fn validate_checkpoint_ref(git_root: &Path, cp: &Checkpoint) -> Result<(), Strin
     Ok(())
 }
 
-fn preview_restore_locked(root: &Path, git_root: &Path, cp: &Checkpoint) -> Result<String, String> {
+fn preview_restore_in_repo(
+    root: &Path,
+    git_root: &Path,
+    cp: &Checkpoint,
+    expand: bool,
+) -> Result<String, String> {
     validate_checkpoint_ref(git_root, cp)?;
     let preview_restore_paths = checkpoint_restore_paths(root, git_root, cp)?;
 
@@ -2589,10 +2605,14 @@ fn preview_restore_locked(root: &Path, git_root: &Path, cp: &Checkpoint) -> Resu
             "Paths: {}\n",
             preview_restore_paths
                 .iter()
+                .take(50)
                 .map(|(relative, _)| relative.to_string_lossy())
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+        if preview_restore_paths.len() > 50 {
+            out.push_str("[additional restore paths omitted]\n");
+        }
     }
     if cp.includes_untracked_sidecar {
         out.push_str("Includes untracked file sidecar(s)\n");
@@ -2601,32 +2621,32 @@ fn preview_restore_locked(root: &Path, git_root: &Path, cp: &Checkpoint) -> Resu
         out.push_str(&format!("WARNING: {warning}\n"));
     }
 
-    // Show diff of checkpoint restore target vs current worktree.
-    let diff = run_git(
-        git_root,
-        &["diff", "--no-ext-diff", "--no-textconv", "--stat", &cp.oid],
-    )
-    .unwrap_or_else(|e| format!("(diff unavailable: {e})"));
-    if !diff.trim().is_empty() {
-        out.push_str("\nRestore diff vs current worktree:\n");
-        out.push_str(&diff);
+    out.push_str("\nTracked diff (checkpoint → current worktree):\n");
+    let mut args = vec![
+        "--no-optional-locks",
+        "--literal-pathspecs",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-renames",
+        "--ignore-submodules=all",
+        "--no-relative",
+        "--stat=100,70,40",
+    ];
+    let style = args.len() - 1;
+    args.extend([cp.oid.as_str(), "--"]);
+    for (relative, _) in &preview_restore_paths {
+        args.push(relative.to_str().ok_or("non-UTF-8 restore path")?);
     }
-
-    let full_diff = run_git(
-        git_root,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            &cp.oid,
-        ],
-    )
-    .unwrap_or_default();
-    let capped = cap_diff(&full_diff, 4000);
-    if !capped.is_empty() {
-        out.push_str("\nUnified diff (capped):\n");
-        out.push_str(&capped);
+    out.push_str(&preview_git_diff(git_root, &args, 4 * 1024, false));
+    if expand {
+        args[style] = "--patch";
+        args.splice(style..style, ["--raw", "-z", "--unified=3"]);
+        out.push_str("\nUnified diff (checkpoint → current worktree):\n");
+        out.push_str(&preview_git_diff(git_root, &args, 16 * 1024, true));
+    } else {
+        out.push_str(&format!("Expand this checkpoint: /undo --diff {}\n", cp.id));
     }
 
     if cp.includes_untracked_sidecar {
@@ -2702,7 +2722,7 @@ fn preview_restore_locked(root: &Path, git_root: &Path, cp: &Checkpoint) -> Resu
     }
     if !created.is_empty() {
         out.push_str(
-            "\nUntracked files created since checkpoint (restore will NOT remove them):\n",
+            "\nCurrent untracked files not in this checkpoint inventory (explicit restore paths may be changed or removed):\n",
         );
         for p in created.iter().take(50) {
             out.push_str(&format!("  + {p}\n"));
@@ -2725,30 +2745,119 @@ fn preview_restore_locked(root: &Path, git_root: &Path, cp: &Checkpoint) -> Resu
         }
     }
 
-    out.push_str("\nUse --apply or /undo --apply to restore.\n");
-    Ok(out)
+    out.push_str(&format!(
+        "\nRestore this checkpoint: /undo {} --apply\n",
+        cp.id
+    ));
+    Ok(cap_diff(&redact_undo_output(&out), 32 * 1024))
+}
+
+pub(crate) fn redact_undo_output(text: &str) -> String {
+    // Account for carriage returns and terminal control sequences from paths
+    // or repository text. Apply privacy detection even in pass-through mode.
+    let safe: String = text
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                || (ch != '\n' && ch != '\t' && ch.is_control())
+            {
+                '�'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    crate::privacy::redact_sensitive_text(&safe).text
+}
+
+fn preview_git_diff(git_root: &Path, args: &[&str], cap: usize, patch: bool) -> String {
+    let Ok(output) = git_command(git_root, args) else {
+        return "[diff unavailable or exceeded the Git output limit]\n".to_string();
+    };
+    if !output.success() {
+        return "[diff unavailable]\n".to_string();
+    }
+    let stdout = if patch && !output.stdout.is_empty() {
+        // --raw -z --patch emits pairs of raw metadata and literal paths,
+        // then a double-NUL separator before the patch. Fail closed if Git
+        // cannot identify all paths for this exact patch, not a second scan.
+        let Some(separator) = output.stdout.windows(2).position(|pair| pair == b"\0\0") else {
+            return "[unified diff withheld: could not verify changed paths]\n".to_string();
+        };
+        let mut fields = output.stdout[..separator].split(|&byte| byte == 0);
+        while let Some(metadata) = fields.next() {
+            let path = fields
+                .next()
+                .and_then(|path| std::str::from_utf8(path).ok());
+            if !metadata.starts_with(b":")
+                || path.is_none_or(|path| {
+                    path.is_empty() || crate::privacy::privacy_sensitive_path(path)
+                })
+            {
+                return "[unified diff withheld: sensitive or unverifiable path]\n".to_string();
+            }
+        }
+        &output.stdout[separator + 2..]
+    } else {
+        &output.stdout
+    };
+    let text = String::from_utf8_lossy(stdout);
+    if text.is_empty() {
+        return "[no tracked differences]\n".to_string();
+    }
+    // Patch prefixes and split old/new hunks can defeat multiline PEM
+    // detection. Do not render a patch with any visible private-key marker.
+    if patch && text.contains("PRIVATE KEY-----") {
+        return "[unified diff withheld: private key marker detected]\n".to_string();
+    }
+    cap_diff(&redact_undo_output(&text), cap)
 }
 
 pub(crate) fn preview_restore(root: &Path, cp: &Checkpoint) -> Result<String, String> {
     let Some(git_root) = repo_root(root)? else {
         return Err("not a git repository".to_string());
     };
-    let _operation_lock = CheckpointOperationLock::acquire(&git_root)?;
-    preview_restore_locked(root, &git_root, cp)
+    preview_restore_in_repo(root, &git_root, cp, false)
+}
+
+pub(crate) fn preview_undo(
+    root: &Path,
+    selector: Option<&str>,
+    expand: bool,
+) -> Result<String, String> {
+    let Some(git_root) = repo_root(root)? else {
+        return Ok("no checkpoints".to_string());
+    };
+    if !checkpoint_storage_exists(&git_root)? {
+        return Ok("no checkpoints".to_string());
+    }
+    assert_checkpoint_storage_untracked(&git_root)?;
+    // Neither create/chmod the lock file nor repair anything on a read.
+    // A concurrent mutation may cause validation to fail closed; retry then.
+    let limit = if selector.is_some() { usize::MAX } else { 1 };
+    let (checkpoints, _) = list_checkpoints_in_repo(&git_root, limit, false, None)?;
+    let target = if let Some(id) = selector {
+        select_checkpoint(&checkpoints, id)?.ok_or_else(|| format!("checkpoint not found: {id}"))?
+    } else if let Some(cp) = checkpoints.first() {
+        cp
+    } else {
+        return Ok("no checkpoints".to_string());
+    };
+    preview_restore_in_repo(root, &git_root, target, expand)
 }
 
 fn cap_diff(diff: &str, max_bytes: usize) -> String {
     if diff.len() <= max_bytes {
         return diff.to_string();
     }
-    let mut result = String::with_capacity(max_bytes + 100);
-    for line in diff.lines() {
-        if result.len() + line.len() + 1 > max_bytes {
-            result.push_str("\n... (diff truncated)");
+    const NOTICE: &str = "[output truncated]\n";
+    let mut result = String::with_capacity(max_bytes);
+    for line in diff.split_inclusive('\n') {
+        if result.len() + line.len() > max_bytes.saturating_sub(NOTICE.len()) {
+            result.push_str(NOTICE);
             break;
         }
         result.push_str(line);
-        result.push('\n');
     }
     result
 }
@@ -3174,15 +3283,14 @@ pub(crate) fn restore_worktree(
     cp: &Checkpoint,
     mode: RestoreMode,
 ) -> Result<String, String> {
+    if mode == RestoreMode::Preview {
+        return preview_restore(root, cp);
+    }
     let Some(git_root) = repo_root(root)? else {
         return Err("not a git repository".to_string());
     };
     let _operation_lock = CheckpointOperationLock::acquire(&git_root)?;
     validate_checkpoint_ref(&git_root, cp)?;
-
-    if mode == RestoreMode::Preview {
-        return preview_restore_locked(root, &git_root, cp);
-    }
 
     if mode == RestoreMode::ResetHead {
         preflight_git_restore_destinations(&git_root, &cp.head, &[], true)?;
@@ -3685,9 +3793,19 @@ fn prune_checkpoint_refs(
     max_age_hours: u64,
 ) -> Result<PruneOutcome, String> {
     ensure_checkpoint_storage(git_root)?;
+    let (cps, retired_refs) = list_checkpoints_in_repo(git_root, usize::MAX, true, None)?;
+    prune_listed_checkpoints(git_root, keep, max_age_hours, cps, retired_refs)
+}
+
+fn prune_listed_checkpoints(
+    git_root: &Path,
+    keep: usize,
+    max_age_hours: u64,
+    cps: Vec<Checkpoint>,
+    retired_refs: Vec<(String, String)>,
+) -> Result<PruneOutcome, String> {
     let now = now_ms();
     let max_age_ms = (max_age_hours as u128) * 3_600_000;
-    let (cps, retired_refs) = list_checkpoints_in_repo(git_root, usize::MAX, true, None)?;
     let mut remaining = Vec::with_capacity(cps.len());
     let mut expired = Vec::new();
     for (i, cp) in cps.into_iter().enumerate() {
@@ -3710,11 +3828,14 @@ fn prune_checkpoint_refs(
     write_checkpoint_manifest(git_root, &remaining)?;
     let mut checkpoints_removed = 0usize;
     for checkpoint in expired {
-        run_git(git_root, &["update-ref", "-d", &checkpoint.ref_name])?;
+        run_git(
+            git_root,
+            &["update-ref", "-d", &checkpoint.ref_name, &checkpoint.oid],
+        )?;
         checkpoints_removed = checkpoints_removed.saturating_add(1);
     }
-    for ref_name in retired_refs {
-        run_git(git_root, &["update-ref", "-d", &ref_name])?;
+    for (ref_name, oid) in retired_refs {
+        run_git(git_root, &["update-ref", "-d", &ref_name, &oid])?;
         checkpoints_removed = checkpoints_removed.saturating_add(1);
     }
     let sidecar_outcome = prune_orphan_sidecars(git_root, &remaining)?;
@@ -3811,8 +3932,15 @@ fn prune_orphan_blobs(
                 continue;
             }
         };
-        if digest.len() != 64
-            || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        // Capture and prune hold the same lock; matching private staging files
+        // cannot belong to a live capture and have no manifest references.
+        let staging = digest
+            .strip_prefix(BLOB_CAPTURE_PREFIX)
+            .is_some_and(|nonce| {
+                nonce.len() == 32 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
+        if (!staging
+            && (digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())))
             || !safe_private_file_metadata(&metadata)
         {
             record_prune_warning(
@@ -4121,16 +4249,23 @@ pub(crate) fn repairable_manifest_validation_error(error: &str) -> bool {
 }
 
 pub(crate) fn find_checkpoint(root: &Path, id_or_ref: &str) -> Result<Option<Checkpoint>, String> {
+    let cps = list_checkpoints(root, usize::MAX)?;
+    Ok(select_checkpoint(&cps, id_or_ref)?.cloned())
+}
+
+fn select_checkpoint<'a>(
+    cps: &'a [Checkpoint],
+    id_or_ref: &str,
+) -> Result<Option<&'a Checkpoint>, String> {
     let selector = id_or_ref.trim();
     if selector.is_empty() {
         return Err("checkpoint selector cannot be empty".to_string());
     }
-    let cps = list_checkpoints(root, usize::MAX)?;
     if let Some(cp) = cps
         .iter()
         .find(|cp| cp.id == selector || cp.ref_name == selector)
     {
-        return Ok(Some(cp.clone()));
+        return Ok(Some(cp));
     }
     let mut matches = cps.iter().filter(|cp| cp.id.starts_with(selector));
     let Some(checkpoint) = matches.next() else {
@@ -4141,7 +4276,7 @@ pub(crate) fn find_checkpoint(root: &Path, id_or_ref: &str) -> Result<Option<Che
             "checkpoint selector is ambiguous; use a longer ID: {selector}"
         ));
     }
-    Ok(Some(checkpoint.clone()))
+    Ok(Some(checkpoint))
 }
 
 pub(crate) fn latest_checkpoint(root: &Path) -> Result<Option<Checkpoint>, String> {
@@ -4184,28 +4319,6 @@ pub(crate) fn tool_needs_checkpoint(name: &str, input: &serde_json::Value) -> bo
     // untracked-content capture.
     let risk = crate::tool_policy::classify_command_risk(name, input);
     risk != crate::tool_policy::CommandRisk::Read
-}
-
-/// Cached repo root lookup for the session.
-pub(crate) struct RepoRootCache {
-    cached: Option<Option<PathBuf>>,
-}
-
-impl RepoRootCache {
-    pub(crate) fn new() -> Self {
-        Self { cached: None }
-    }
-
-    pub(crate) fn get(&mut self, root: &Path) -> Result<Option<PathBuf>, String> {
-        if let Some(Some(cached)) = &self.cached {
-            return Ok(Some(cached.clone()));
-        }
-        let discovered = repo_root(root)?;
-        if discovered.is_some() {
-            self.cached = Some(discovered.clone());
-        }
-        Ok(discovered)
-    }
 }
 
 #[cfg(test)]

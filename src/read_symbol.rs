@@ -9,12 +9,57 @@ pub(crate) const SELECTOR_MAX_BYTES: usize = 1024;
 pub(crate) const LINE_MAX: usize = 1_000_000;
 const SUGGESTION_LIMIT: usize = 5;
 const FUZZY_MAX_BYTES: usize = 256;
+const OUTLINE_MAX_SYMBOLS: usize = 200;
+const OUTLINE_MAX_BYTES: usize = 16 * 1024;
 
 type WindowResult = Result<Option<((usize, usize), bool)>, String>;
 
 pub(crate) enum Selector<'a> {
     Symbol(&'a str),
     Line(usize),
+    Outline,
+}
+
+pub(crate) fn selector(input: &serde_json::Value) -> Result<Selector<'_>, String> {
+    let symbol = match input["symbol"].as_str() {
+        Some(symbol) => Some(symbol.trim()),
+        None if input["symbol"].is_null() => None,
+        None => return Err("symbol must be a string".to_string()),
+    };
+    if let Some(symbol) = symbol {
+        if symbol.chars().any(char::is_control) {
+            return Err("symbol must not contain control characters".to_string());
+        }
+        if symbol.len() > SELECTOR_MAX_BYTES {
+            return Err(format!(
+                "symbol exceeds the {SELECTOR_MAX_BYTES} byte limit"
+            ));
+        }
+    }
+    let line = match input["line"].as_u64().and_then(|n| usize::try_from(n).ok()) {
+        Some(line) if line > 0 => Some(line),
+        None if input["line"].is_null() => None,
+        _ => return Err("line must be a positive integer".to_string()),
+    };
+    match input.get("outline").map(serde_json::Value::as_bool) {
+        Some(None) => return Err("outline must be a boolean".to_string()),
+        Some(Some(true)) => {
+            if input.get("symbol").is_some() || input.get("line").is_some() {
+                return Err("outline cannot be combined with symbol or line".to_string());
+            }
+            if input.get("context").is_some() {
+                return Err("context is only supported for symbol or line".to_string());
+            }
+            return Ok(Selector::Outline);
+        }
+        _ => {}
+    }
+    match (symbol.filter(|s| !s.is_empty()), line) {
+        (Some(symbol), None) => Ok(Selector::Symbol(symbol)),
+        (None, Some(line)) => Ok(Selector::Line(line)),
+        (None, None) => Err("provide symbol or line, or set outline to true".to_string()),
+        _ => Err("provide exactly one of symbol or line".to_string()),
+    }
 }
 
 #[derive(Clone)]
@@ -35,6 +80,7 @@ struct RustIndex {
     impls: Vec<(String, TextRange)>,
     containers: Vec<TextRange>,
     incomplete: bool,
+    parse_error_at: Option<u32>,
 }
 
 pub(crate) fn read(
@@ -74,11 +120,21 @@ pub(crate) fn read(
         content
     };
     let starts = line_starts(content)?;
+    if matches!(selector, Selector::Outline) {
+        if !rust {
+            return Err(
+                "outline is only supported for Rust files; use symbol or line for other languages"
+                    .to_string(),
+            );
+        }
+        return Ok(RustIndex::new(content).outline(&starts, cap));
+    }
     if starts.is_empty() {
         return Err(format!("{display_path} is empty"));
     }
-    let rust_index = rust.then(|| RustIndex::new(content)).transpose()?;
+    let rust_index = rust.then(|| RustIndex::new(content));
     let ((start, end), incomplete) = match selector {
+        Selector::Outline => unreachable!("outline handled before block selection"),
         Selector::Line(line) => {
             if line == 0 || line > starts.len() {
                 return Err(format!(
@@ -115,6 +171,9 @@ pub(crate) fn read(
     let mut rendered = render_window(content, &starts, start, end, cap);
     if incomplete {
         rendered.push_str("\n[incomplete Rust item: terminator not found before EOF]\n");
+    }
+    if let Some(byte) = rust_index.and_then(|index| index.parse_error_at) {
+        let _ = writeln!(rendered, "\n[partial parse: syntax error at byte {byte}]");
     }
     Ok(rendered)
 }
@@ -168,7 +227,7 @@ fn with_context(start: usize, end: usize, lines: usize, context: usize) -> (usiz
 }
 
 impl RustIndex {
-    fn new(content: &str) -> Result<Self, String> {
+    fn new(content: &str) -> Self {
         let parse = SourceFile::parse(content, Edition::CURRENT);
         let errors = parse.errors();
         let incomplete = !errors.is_empty()
@@ -176,23 +235,16 @@ impl RustIndex {
                 u32::from(error.range().end()) as usize >= content.len().saturating_sub(1)
                     && error.to_string().contains("expected R_CURLY")
             });
-        if !errors.is_empty() && !incomplete {
-            let error = &errors[0];
-            return Err(format!(
-                "cannot safely read Rust source: {} at byte {}",
-                error,
-                u32::from(error.range().start())
-            ));
-        }
         let file = parse.tree();
         let mut index = Self {
             candidates: Vec::new(),
             impls: Vec::new(),
             containers: Vec::new(),
             incomplete,
+            parse_error_at: errors.first().map(|error| u32::from(error.range().start())),
         };
         index.collect_items(file.items(), None);
-        Ok(index)
+        index
     }
 
     fn collect_items(&mut self, items: impl Iterator<Item = ast::Item>, module: Option<&str>) {
@@ -298,6 +350,38 @@ impl RustIndex {
             ast::ExternItem::TypeAlias(node) => self.push_named(&node, "type", module, None),
             ast::ExternItem::MacroCall(_) => {}
         }
+    }
+
+    fn outline(&self, starts: &[usize], cap: usize) -> String {
+        const TRUNCATED: &str = "[outline truncated]\n";
+        let cap = cap.min(OUTLINE_MAX_BYTES);
+        let mut out = self.parse_error_at.map_or_else(String::new, |byte| {
+            format!("[partial parse: syntax error at byte {byte}]\n")
+        });
+        let symbol_cap = cap.saturating_sub(TRUNCATED.len());
+        if self.candidates.is_empty() {
+            out.push_str("[no Rust symbols found]\n");
+        }
+        for (i, candidate) in self.candidates.iter().enumerate() {
+            let (start, end) = range_lines(candidate.range, starts);
+            let line = format!(
+                "{}-{}  {} {}\n",
+                start + 1,
+                end + 1,
+                candidate.kind,
+                candidate.qualified_name()
+            );
+            if i == OUTLINE_MAX_SYMBOLS || out.len().saturating_add(line.len()) > symbol_cap {
+                out.push_str(TRUNCATED);
+                break;
+            }
+            out.push_str(&line);
+        }
+        // Fixed notices and complete lines only (including very small caller caps).
+        if out.len() > cap {
+            out.truncate(out[..cap].rfind('\n').map_or(0, |i| i + 1));
+        }
+        out
     }
 
     fn line_window(&self, line: usize, starts: &[usize], context: usize) -> ((usize, usize), bool) {
@@ -625,11 +709,24 @@ fn generic_symbol_window(
     let index = (0..starts.len()).find(|index| {
         source_line(content, starts, *index).is_some_and(|line| declaration(line, symbol))
     })?;
+    let header = source_line(content, starts, index)?;
+    let indentation = |line: &str| line.len() - line.trim_start().len();
+    let indentation_sensitive = header.trim_end().ends_with(':');
     let mut end = index;
     let mut braces = 0i32;
     let mut opened = false;
     for line_index in index..starts.len() {
         let line = source_line(content, starts, line_index)?;
+        if indentation_sensitive && line_index > index {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if indentation(line) <= indentation(header) {
+                break;
+            }
+            end = line_index;
+            continue;
+        }
         for byte in line.bytes() {
             match byte {
                 b'{' => {
@@ -835,8 +932,12 @@ fn fuzzy_score(query: &str, candidate: &str) -> Option<usize> {
     if candidate.contains(&query) {
         return Some(30 + candidate.len().saturating_sub(query.len()));
     }
+    let limit = (query.len().max(candidate.len()) / 3).max(2);
+    if query.chars().count().abs_diff(candidate.chars().count()) > limit {
+        return None;
+    }
     let distance = levenshtein(&query, &candidate);
-    (distance <= (query.len().max(candidate.len()) / 3).max(2)).then_some(50 + distance * 4)
+    (distance <= limit).then_some(50 + distance * 4)
 }
 
 fn levenshtein(left: &str, right: &str) -> usize {
@@ -993,6 +1094,22 @@ impl Second { fn new() { /* } */ } }
     }
 
     #[test]
+    fn python_symbol_includes_indented_body_after_blank_line() {
+        let source = "def target():\n    first()\n\n    second()\n\ndef other():\n    pass\n";
+        let output = read(
+            source,
+            "example.py",
+            false,
+            Selector::Symbol("target"),
+            0,
+            4096,
+        )
+        .unwrap();
+        assert!(output.contains("second()"), "{output}");
+        assert!(!output.contains("other()"), "{output}");
+    }
+
+    #[test]
     fn parses_crlf_sources_with_backslash_newline_continuations() {
         let crlf = "const X: &str = \"\\\r\ncontinued\";\r\nfn target() {}\r\n";
         let output = rust(crlf, Selector::Symbol("target")).unwrap();
@@ -1000,11 +1117,15 @@ impl Second { fn new() { /* } */ } }
     }
 
     #[test]
-    fn malformed_rust_fails_closed_but_incomplete_item_is_marked() {
-        let malformed =
-            rust("fn broken() { let x = \"; }", Selector::Symbol("broken")).unwrap_err();
+    fn malformed_rust_keeps_partial_symbols_and_marks_errors() {
+        let malformed = rust(
+            "fn intact() {}\nfn broken() { let x = \"; }",
+            Selector::Symbol("intact"),
+        )
+        .unwrap();
+        assert!(malformed.contains("fn intact()"), "{malformed}");
         assert!(
-            malformed.contains("cannot safely read Rust source"),
+            malformed.contains("[partial parse: syntax error at byte "),
             "{malformed}"
         );
         let incomplete = rust("fn pending() {\n", Selector::Symbol("pending")).unwrap();

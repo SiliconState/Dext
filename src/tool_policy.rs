@@ -345,47 +345,12 @@ pub(crate) fn tool_input_issue(name: &str, input: &Value) -> Option<String> {
             None
         }
         "read_symbol" => {
-            if !input["symbol"].is_null() && !input["symbol"].is_string() {
-                return Some("symbol must be a string".to_string());
-            }
-            if input["symbol"]
-                .as_str()
-                .map(str::trim)
-                .is_some_and(|symbol| symbol.chars().any(char::is_control))
-            {
-                return Some("symbol must not contain control characters".to_string());
-            }
-            if input["symbol"]
-                .as_str()
-                .map(str::trim)
-                .is_some_and(|symbol| symbol.len() > crate::read_symbol::SELECTOR_MAX_BYTES)
-            {
-                return Some(format!(
-                    "symbol exceeds the {} byte limit",
-                    crate::read_symbol::SELECTOR_MAX_BYTES
-                ));
-            }
-            if !input["line"].is_null()
-                && !input["line"]
-                    .as_u64()
-                    .is_some_and(|line| line > 0 && usize::try_from(line).is_ok())
-            {
-                return Some("line must be a positive integer".to_string());
-            }
             if !input["context"].is_null()
                 && input["context"].as_u64().is_none_or(|context| context > 50)
             {
                 return Some("context must be an integer from 0 through 50".to_string());
             }
-            let has_symbol = input["symbol"]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty());
-            let has_line = input["line"].as_u64().is_some_and(|line| line > 0);
-            match (has_symbol, has_line) {
-                (true, false) | (false, true) => None,
-                (false, false) => Some("provide symbol or line".to_string()),
-                (true, true) => Some("provide only one of symbol or line".to_string()),
-            }
+            crate::read_symbol::selector(input).err()
         }
         "git_commit" => {
             if !input["paths"].is_null() {

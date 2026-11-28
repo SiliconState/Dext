@@ -258,14 +258,22 @@ pub(crate) enum AgentEvent {
     },
 }
 
+pub(crate) type LiveOutputSender = std::sync::Arc<dyn Fn(AgentEvent) + Send + Sync>;
+
 pub(crate) trait EventSink: Send + Sync {
     fn emit(&mut self, event: AgentEvent);
     fn request_permission(&mut self, name: &str, input: &Value) -> Choice;
-    fn request_ui(&mut self, _pack: &str, _request: &UiRequest) -> UiResponse {
-        UiResponse::error(
-            "unsupported",
-            "this frontend does not provide the pack UI channel",
-        )
+    fn request_ui<'a>(
+        &'a mut self,
+        _pack: &'a str,
+        _request: &'a UiRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UiResponse> + Send + 'a>> {
+        Box::pin(async {
+            UiResponse::error(
+                "unsupported",
+                "this frontend does not provide the pack UI channel",
+            )
+        })
     }
     fn ui_methods(&self) -> Vec<String> {
         Vec::new()
@@ -274,7 +282,7 @@ pub(crate) trait EventSink: Send + Sync {
     fn machine_live_output(&self) -> bool {
         false
     }
-    fn live_output_sender(&self) -> Option<tokio::sync::mpsc::Sender<AgentEvent>> {
+    fn live_output_sender(&self) -> Option<LiveOutputSender> {
         None
     }
     fn request_local_auth_secret_async<'a>(

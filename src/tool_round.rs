@@ -1,5 +1,13 @@
 use crate::*;
 
+fn installation_fingerprint_unavailable() -> &'static str {
+    if crate::tool_children_inherit_credentials() {
+        "installation blocked: DEXT_INHERIT_TOOL_CREDENTIALS=1 disables workspace fingerprinting; unset it and rerun verification before installing Dext"
+    } else {
+        "installation blocked: current workspace fingerprint is unavailable; inspect repository state and retry before installing Dext"
+    }
+}
+
 pub(crate) enum Plan {
     Immediate {
         content: String,
@@ -365,7 +373,7 @@ impl Agent {
                     && verification_fingerprint.is_none()
                 {
                     plan = Some(Plan::Immediate {
-                        content: "installation blocked: current workspace fingerprint is unavailable; inspect repository state and retry before installing Dext".to_string(),
+                        content: installation_fingerprint_unavailable().to_string(),
                         is_error: Some(true),
                     });
                 }
@@ -937,7 +945,7 @@ impl Agent {
                                     );
                                 }
                                 match fingerprint.as_deref() {
-                                    None => Some("installation blocked: current workspace fingerprint is unavailable; inspect repository state and retry before installing Dext".to_string()),
+                                    None => Some(installation_fingerprint_unavailable().to_string()),
                                     Some(value) if !self.work_ledger.required_gates_passed(value) => Some("installation blocked: the required Dext verification gates have not all passed for the current workspace fingerprint".to_string()),
                                     Some(_) => None,
                                 }
@@ -1141,7 +1149,7 @@ impl Agent {
                 event_call_id,
                 name,
                 input,
-                journal_input: _journal_input,
+                journal_input,
                 input_str,
                 summary,
                 hosts,
@@ -1222,23 +1230,23 @@ impl Agent {
                 );
             }
 
-            let post_tool_result = self.privacy.redact_text(&content).text;
-            let post_tool_input = self.privacy.redact_text(&input_str).text;
-            let post_env = [
-                ("DEXT_TOOL_NAME", name.as_str()),
-                ("DEXT_TOOL_INPUT", post_tool_input.as_str()),
-                ("DEXT_TOOL_RESULT", post_tool_result.as_str()),
-                ("DEXT_TOOL_CALL_ID", tool_use_id.as_str()),
-                (
-                    "DEXT_SESSION_ID",
-                    if self.session_enabled {
-                        self.session_id.as_str()
-                    } else {
-                        ""
-                    },
-                ),
-            ];
-            if hooks_approved {
+            if hooks_approved && !self.hooks.post_tool.is_empty() {
+                let post_tool_result = self.privacy.redact_text(&content).text;
+                let post_tool_input = self.privacy.redact_text(&input_str).text;
+                let post_env = [
+                    ("DEXT_TOOL_NAME", name.as_str()),
+                    ("DEXT_TOOL_INPUT", post_tool_input.as_str()),
+                    ("DEXT_TOOL_RESULT", post_tool_result.as_str()),
+                    ("DEXT_TOOL_CALL_ID", tool_use_id.as_str()),
+                    (
+                        "DEXT_SESSION_ID",
+                        if self.session_enabled {
+                            self.session_id.as_str()
+                        } else {
+                            ""
+                        },
+                    ),
+                ];
                 for (out, _code, _) in self.hooks.fire(
                     "post_tool",
                     &name,
@@ -1345,9 +1353,7 @@ impl Agent {
             let verification_command = if !ran_runtime && matches!(name.as_str(), "bash" | "csvkit")
             {
                 if name == "bash" {
-                    serde_json::from_str::<Value>(&input_str)
-                        .ok()
-                        .and_then(|v| v["command"].as_str().map(String::from))
+                    journal_input["command"].as_str().map(String::from)
                 } else {
                     Some(ui_summary.clone())
                 }

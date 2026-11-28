@@ -238,7 +238,7 @@ Use `/compact background off` to use regular compaction only, `/compact backgrou
 
 For startup, `dext --background-compact=off` or `--background-compact=on` explicitly overrides the saved preference and persists it in a durable session. Precedence is explicit CLI, saved `background_compact` Boolean, then `DEXT_BACKGROUND_COMPACT` startup default (unset means on; `0` means off). The environment does not override an existing saved session choice. `/compact` still runs manual blocking compaction; automatic regular compaction remains the fallback when speculation is disabled, stale, failed, suspended or insufficient. Hosts receive `ready.background_compact` and `background_compaction_setting {enabled}`; a graphical UI toggle requires host support for this new contract.
 
-Application revalidates session/config/history epochs, prefix SHA-256 and tool pairing, requires a useful reduction, and splices onto the current tail. History is saved before publishing an application event. At headroom exhaustion the existing job gets a cancellable 10-second wait, followed by the normal blocking recovery if needed; an insufficient result cannot authorize an oversized foreground request. Speculation has a 60-second total deadline, existing four-attempt Responses retry ceiling, 4 MiB prefix/request/response bounds and a 30-second cooldown. Rate-limited speculation is not retried; the same prefix is not repeatedly resubmitted. Configured budgets and `pre_request` hooks disable speculation rather than guessing spend reservations or bypassing a hook gate.
+Application revalidates session/config/history epochs, prefix SHA-256 and tool pairing, requires a useful reduction, and splices onto the current tail. History is saved before publishing an application event. At headroom exhaustion the existing job gets a cancellable 10-second wait, followed by the normal blocking recovery if needed; an insufficient result cannot authorize an oversized foreground request. Speculation has a 60-second total deadline, four-attempt transient summary retry ceiling across provider contracts, 4 MiB prefix/request/response bounds and a 30-second cooldown. Rate-limited speculation is not retried; the same prefix is not repeatedly resubmitted. Configured budgets and `pre_request` hooks disable speculation rather than guessing spend reservations or bypassing a hook gate.
 
 Persistent TUI and NDJSON loops apply completions while idle without requiring new input. Background status does not mark a user turn working or disable input. Esc/interrupt, manual compaction, session/route/privacy/context/threshold changes and exit cancel or invalidate the job. One-shot exit applies a ready candidate and settles unfinished speculation within 100 ms before aborting/reaping it. Jobs and credentials are never persisted or inherited by kept forks. Known summary usage is added once after worker termination, including discarded attempts; synchronous session switches save best-known old accounting before replacing identity/root or installing restored totals. Save failure blocks the switch and preserves a retry fence without double charging; current-file reload retains newly retired usage, rejected load preflight preserves the live job, and successful retirement clears prefix deduplication. Unfinished billing remains unknown. Missing provider usage and remote billing on cancellation are explicitly unknown, not claimed zero. A successful retry cannot erase uncertainty from an earlier unobserved attempt; usage decoded before terminal validation fails is still counted. TUI idle completion and shutdown checkpoint accumulated usage even when a summary is discarded or fails. Both blocking and background summaries, fallback warnings and failure details are privacy-redacted before installed history, events, observers and saving. Blocking compaction saves a pair-closed candidate before reporting success or invoking `post_compact`; save failure keeps the original history. `post_compact` runs only after application.
 
@@ -414,8 +414,9 @@ CLI undo commands:
 
 ```bash
 dext undo --list
-dext undo --preview <checkpoint-id>
-dext undo --apply <checkpoint-id>
+dext undo --preview [checkpoint-id]
+dext undo --diff [checkpoint-id]
+dext undo --apply [checkpoint-id]
 dext undo --prune
 dext undo --repair
 # equivalent explicit recovery command:
@@ -427,6 +428,7 @@ Interactive undo commands:
 ```text
 /undo --list
 /undo                 # preview latest checkpoint
+/undo --diff [id]      # expand the tracked patch without applying it
 /undo --apply         # restore latest checkpointed worktree paths
 /undo <id>
 /undo <id> --apply
@@ -434,10 +436,10 @@ Interactive undo commands:
 /undo --repair
 ```
 
-Normal undo restores checkpointed worktree paths with literal Git pathspecs and does not move `HEAD`. Sidecar files and symlinks are revalidated and atomically replaced on supported platforms.
+Preview shows a bounded diffstat and untracked-file recovery notes without restoring files or updating the Git index or checkpoint metadata. `--diff` also shows up to 16 KiB of redacted unified diff, limited to the checkpoint's restore paths when specified. It does not invoke external diff or text conversion, and withholds the patch if any changed path is sensitive or cannot be verified. Normal undo restores checkpointed worktree paths with literal Git pathspecs and does not move `HEAD`. Sidecar files and symlinks are revalidated and atomically replaced on supported platforms.
 
 Checkpoint manifest/lock ownership, symlink, hardlink, and group/world-write defects remain fail-closed. Owner-owned files that are only group/world-readable are recoverable: startup and the pre-mutation checkpoint boundary normalize them to mode `0600` on Unix and report the repair. `dext checkpoint repair` or `/undo --repair` is checkpoint-free: it validates the storage path, quarantines an invalid manifest byte-for-byte as `manifest.txt.quarantine-<timestamp>-<nonce>`, creates a new empty private manifest, and leaves hidden refs intact until ordinary prune removes orphans. Doctor reports observed modes and whether mutating tools are blocked, with the repair command only for manifest validation failures; a manifest between the 256 KiB doctor inspection ceiling and 16 MiB runtime limit is reported as bounded-but-uninspected rather than corrupt.
-Moving `HEAD` requires the CLI's explicit reset-head mode.
+Moving `HEAD` requires the CLI-only `dext undo --reset-head [checkpoint-id]`; it resets the index and tracked worktree as well. Use one undo action at a time: unknown arguments and conflicting flags are rejected before checkpoint access. Preview prints the exact checkpoint ID for follow-up, so applying that checkpoint cannot accidentally select a newer one.
 
 Mutation previews are shown before permission prompts for `write_file`,
 `edit_file`, and `multi_edit` when preview mode is enabled:
@@ -474,7 +476,7 @@ Frugal mode uses lean schemas by default, keeps explicit toolset/schema selectio
 
 Budget caps accept the documented compact `t` suffix as well as `tok`, reject duplicate dollar or token dimensions in combined caps instead of silently keeping one value, and reject empty combined components. An invalid `DEXT_BUDGET_CAP` fails startup instead of silently disabling the guard.
 
-Native `read_file` windows require positive integer offsets/limits, stop once they detect additional data beyond an explicit limit, and check cancellation between bounded input chunks, including within very long lines. `read_symbol` validates its line/context selectors, checks cancellation while loading, and rejects source files above 8 MiB; use `rg` plus focused `read_file` windows for larger files.
+Native `read_file` windows require positive integer offsets/limits, stop once they detect additional data beyond an explicit limit, and check cancellation between bounded input chunks, including within very long lines. `read_symbol` validates its line/context selectors, checks cancellation while loading, and rejects source files above 8 MiB; use `rg` plus focused `read_file` windows for larger files. For Rust, set `outline: true` instead of `symbol` or `line` to list qualified symbols with line ranges. The outline is bounded and reports partial syntax parses. Non-Rust files still accept symbol or line lookup.
 
 `/usage`, `/status`, JSON output, and session headers report provider token usage after each completed model request. Anthropic-family responses use input/output/cache counters, OpenAI-compatible streaming requests ask for usage chunks, and local llama.cpp uses streamed `timings.cache_n/prompt_n/predicted_n` so cached-prefix reuse is counted separately from new prompt tokens. Dollar estimates use provider/model price tables or the `DEXT_*_USD_PER_MTOK` environment overrides listed below; local defaults to zero dollar cost.
 

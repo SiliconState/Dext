@@ -4,6 +4,7 @@ mod crash;
 mod diagram;
 mod events;
 mod git_checkpoints;
+mod git_filter_cache;
 mod image;
 mod list_render;
 mod mutation_preview;
@@ -14,6 +15,7 @@ mod privacy;
 mod process_tree;
 mod provider;
 mod read_symbol;
+mod reasoning_summary;
 mod sandbox;
 mod seats;
 mod secret_redactor;
@@ -116,7 +118,6 @@ pub(crate) const PROMPT_CONTEXT_FILE_MAX_BYTES: usize = 1024 * 1024;
 pub(crate) const TODO_STATE_MAX_BYTES: usize = 256 * 1024;
 const PROCESS_STREAM_CAPTURE_CAP: usize = 6_000;
 const PROCESS_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
-const LIVE_OUTPUT_EVENT_QUEUE_CAP: usize = 256;
 const CARGO_DIAGNOSTIC_SUMMARY_LIMIT: usize = 20;
 const LSP_DIAGNOSTIC_FILE_LIMIT: usize = 64;
 const LSP_DIAGNOSTIC_DIRECTORY_LIMIT: usize = 1_024;
@@ -1767,7 +1768,7 @@ struct NdjsonChannels {
     runtime_control_tx: tokio::sync::mpsc::UnboundedSender<String>,
     steering_tx: tokio::sync::mpsc::UnboundedSender<String>,
     permission_tx: std::sync::mpsc::SyncSender<PermissionReply>,
-    ui_tx: std::sync::mpsc::SyncSender<UiReply>,
+    ui_tx: tokio::sync::mpsc::Sender<UiReply>,
     ui_capabilities: Arc<std::sync::RwLock<UiCapabilities>>,
     pending_ui: Arc<PendingUiRequest>,
     busy: Arc<AtomicBool>,
@@ -2320,35 +2321,47 @@ impl EventSink for JsonSink {
         choice
     }
 
-    fn request_ui(&mut self, pack: &str, request: &pack_runtime::RuntimeUiRequest) -> UiResponse {
-        if self.mode != OutputMode::StreamJson {
-            return UiResponse::error("unsupported", "pack UI requires the NDJSON host protocol");
-        }
-        let Some(bridge) = self.ui.as_mut() else {
-            return UiResponse::error("unsupported", "pack UI requires the NDJSON host protocol");
-        };
-        if !bridge.supports(&request.method) {
-            return UiResponse::error(
-                "unsupported",
-                format!("host did not advertise UI method '{}'", request.method),
-            );
-        }
-        bridge.next_id += 1;
-        let id = format!("ui-{}-{}", std::process::id(), bridge.next_id);
-        if let Err(message) = bridge.begin(&id) {
-            return UiResponse::error("unavailable", message);
-        }
-        Self::emit_json_line(&json!({
-            "event": "ui.request",
-            "data": {
-                "id": id,
-                "pack": pack,
-                "request_id": request.id,
-                "method": request.method,
-                "params": request.params,
+    fn request_ui<'a>(
+        &'a mut self,
+        pack: &'a str,
+        request: &'a pack_runtime::RuntimeUiRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UiResponse> + Send + 'a>> {
+        Box::pin(async move {
+            if self.mode != OutputMode::StreamJson {
+                return UiResponse::error(
+                    "unsupported",
+                    "pack UI requires the NDJSON host protocol",
+                );
             }
-        }));
-        bridge.wait(&id)
+            let Some(bridge) = self.ui.as_mut() else {
+                return UiResponse::error(
+                    "unsupported",
+                    "pack UI requires the NDJSON host protocol",
+                );
+            };
+            if !bridge.supports(&request.method) {
+                return UiResponse::error(
+                    "unsupported",
+                    format!("host did not advertise UI method '{}'", request.method),
+                );
+            }
+            bridge.next_id += 1;
+            let id = format!("ui-{}-{}", std::process::id(), bridge.next_id);
+            if let Err(message) = bridge.begin(&id) {
+                return UiResponse::error("unavailable", message);
+            }
+            Self::emit_json_line(&json!({
+                "event": "ui.request",
+                "data": {
+                    "id": id,
+                    "pack": pack,
+                    "request_id": request.id,
+                    "method": request.method,
+                    "params": request.params,
+                }
+            }));
+            bridge.wait(&id).await
+        })
     }
 
     fn ui_methods(&self) -> Vec<String> {
@@ -2818,12 +2831,29 @@ fn image_reference_is_active(
     message_index >= current_turn_start && disclosure_target == Some(current_target)
 }
 
-/// The conversation cache marker covers only eligible blocks before live pixels.
+#[cfg(test)]
 fn anthropic_wire_messages(
     messages: &[Message],
     cache_enabled: bool,
     current_target: &str,
     interrupt: Option<&AtomicBool>,
+) -> Result<Vec<Value>> {
+    anthropic_wire_messages_cached(
+        messages,
+        cache_enabled,
+        current_target,
+        interrupt,
+        &Mutex::default(),
+    )
+}
+
+/// The conversation cache marker covers only eligible blocks before live pixels.
+fn anthropic_wire_messages_cached(
+    messages: &[Message],
+    cache_enabled: bool,
+    current_target: &str,
+    interrupt: Option<&AtomicBool>,
+    image_cache: &Mutex<image::TurnImageCache>,
 ) -> Result<Vec<Value>> {
     let current_turn_start = messages
         .iter()
@@ -2852,7 +2882,12 @@ fn anthropic_wire_messages(
                 message_index,
                 current_turn_start,
             ) {
-                match active_image_wire(&reference, interrupt, &mut image_budget) {
+                match active_image_wire_cached(
+                    &reference,
+                    interrupt,
+                    &mut image_budget,
+                    image_cache,
+                ) {
                     Ok((media_type, data)) => json!({
                         "type": "image",
                         "source": {"type": "base64", "media_type": media_type, "data": data}
@@ -3052,16 +3087,26 @@ fn image_placeholder(reference: &image::ImageReference, detail: &str) -> String 
     )
 }
 
+#[cfg(test)]
 fn active_image_wire(
     reference: &image::ImageReference,
     interrupt: Option<&AtomicBool>,
     budget: &mut image::ImageBudget,
 ) -> std::result::Result<(String, String), String> {
+    active_image_wire_cached(reference, interrupt, budget, &Mutex::default())
+}
+
+fn active_image_wire_cached(
+    reference: &image::ImageReference,
+    interrupt: Option<&AtomicBool>,
+    budget: &mut image::ImageBudget,
+    cache: &Mutex<image::TurnImageCache>,
+) -> std::result::Result<(String, String), String> {
     budget.check_available()?;
-    let prepared = image::prepare_if_unchanged(reference, interrupt)?;
-    budget.admit(prepared.bytes.len())?;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(prepared.bytes);
-    Ok((prepared.reference.media_type, encoded))
+    let bytes = image::TurnImageCache::approved_bytes(cache, reference, interrupt)?;
+    budget.admit(bytes.len())?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes.as_ref());
+    Ok((reference.media_type.clone(), encoded))
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -3637,142 +3682,10 @@ pub(crate) struct OaiFunctionDef {
 }
 
 pub(crate) fn normalize_reasoning_summary_text(text: &str) -> String {
-    let mut normalized = String::with_capacity(text.len());
-    let mut remaining = text;
-    while let Some(start) = remaining.find("<!--") {
-        normalized.push_str(&remaining[..start]);
-        let comment = &remaining[start + "<!--".len()..];
-        let paragraph_separator = normalized
-            .chars()
-            .rev()
-            .take_while(|ch| ch.is_whitespace())
-            .filter(|ch| *ch == '\n')
-            .count()
-            >= 2;
-        let in_markdown_code = markdown_code_span_open(&normalized);
-        let Some(end) = comment.find("-->") else {
-            let heading_separator = ends_with_reasoning_heading(&normalized);
-            if !in_markdown_code
-                && (paragraph_separator || heading_separator)
-                && comment.trim().is_empty()
-            {
-                normalized.truncate(normalized.trim_end().len());
-            } else {
-                normalized.push_str(&remaining[start..]);
-            }
-            return separate_adjacent_reasoning_headings(&normalized);
-        };
-        let after = &comment[end + "-->".len()..];
-        let empty_heading_separator = !in_markdown_code
-            && comment[..end].trim().is_empty()
-            && ends_with_reasoning_heading(&normalized)
-            && (after.trim().is_empty() || after.trim_start().starts_with("**"));
-        if !in_markdown_code
-            && (paragraph_separator || empty_heading_separator)
-            && comment[..end].trim().is_empty()
-        {
-            normalized.truncate(normalized.trim_end().len());
-            if after.trim().is_empty() {
-                return separate_adjacent_reasoning_headings(&normalized);
-            }
-            normalized.push_str("\n\n");
-            remaining = if empty_heading_separator {
-                after.trim_start()
-            } else {
-                after
-            };
-            continue;
-        } else {
-            normalized.push_str("<!--");
-            normalized.push_str(&comment[..end]);
-            normalized.push_str("-->");
-        }
-        remaining = after;
-    }
-    normalized.push_str(remaining);
-    separate_adjacent_reasoning_headings(&normalized)
-}
-
-fn ends_with_reasoning_heading(text: &str) -> bool {
-    let line = text
-        .trim_end()
-        .rsplit('\n')
-        .next()
-        .unwrap_or_default()
-        .trim();
-    line.len() > 4
-        && line.starts_with("**")
-        && line.ends_with("**")
-        && !line[2..line.len() - 2].contains("**")
-}
-
-fn advance_markdown_code_delimiter(delimiter: &mut Option<usize>, text: &str) {
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'`' {
-            index += 1;
-            continue;
-        }
-        let start = index;
-        while index < bytes.len() && bytes[index] == b'`' {
-            index += 1;
-        }
-        let run = index - start;
-        match *delimiter {
-            None => *delimiter = Some(run),
-            Some(open) if open == run => *delimiter = None,
-            Some(_) => {}
-        }
-    }
-}
-
-fn markdown_code_span_open(text: &str) -> bool {
-    let mut delimiter = None;
-    advance_markdown_code_delimiter(&mut delimiter, text);
-    delimiter.is_some()
-}
-
-fn separate_adjacent_reasoning_headings(text: &str) -> String {
-    let mut separated = String::with_capacity(text.len());
-    let mut remaining = text;
-    let mut in_bold = false;
-    let mut bold_started_as_heading = false;
-    let mut code_delimiter = None;
-    while let Some(marker) = remaining.find("**") {
-        let before_marker = &remaining[..marker];
-        separated.push_str(before_marker);
-        advance_markdown_code_delimiter(&mut code_delimiter, before_marker);
-        if code_delimiter.is_none() && !in_bold {
-            bold_started_as_heading = separated
-                .rsplit('\n')
-                .next()
-                .is_none_or(|line| line.trim().is_empty());
-        }
-        separated.push_str("**");
-        remaining = &remaining[marker + 2..];
-        if code_delimiter.is_some() {
-            continue;
-        }
-        in_bold = !in_bold;
-        if !in_bold && bold_started_as_heading {
-            let whitespace_len = remaining
-                .find(|ch: char| !ch.is_whitespace())
-                .unwrap_or(remaining.len());
-            let whitespace = &remaining[..whitespace_len];
-            if remaining[whitespace_len..].starts_with("**")
-                && (whitespace.is_empty() || whitespace.contains('\n'))
-            {
-                let newline_count = whitespace.chars().filter(|ch| *ch == '\n').count();
-                for _ in 0..newline_count.max(2) {
-                    separated.push('\n');
-                }
-                remaining = &remaining[whitespace_len..];
-            }
-        }
-    }
-    separated.push_str(remaining);
-    separated
+    let mut summary = reasoning_summary::ReasoningSummary::default();
+    let mut normalized = summary.push(text);
+    normalized.push_str(&summary.finish());
+    normalized
 }
 
 fn normalize_restored_chatgpt_reasoning(history: &mut [Message]) {
@@ -3783,28 +3696,6 @@ fn normalize_restored_chatgpt_reasoning(history: &mut [Message]) {
             }
         }
     }
-}
-
-fn reasoning_summary_stream_delta(raw: &str, emitted: &mut String) -> Option<String> {
-    let mut visible = normalize_reasoning_summary_text(raw);
-    for partial_comment_start in ["<!-", "<!", "<"] {
-        if raw.ends_with(partial_comment_start) && visible.ends_with(partial_comment_start) {
-            visible.truncate(visible.len() - partial_comment_start.len());
-            break;
-        }
-    }
-    while visible.ends_with([' ', '\t']) {
-        visible.pop();
-    }
-    if let Some(before_star) = visible.strip_suffix('*') {
-        let stable = before_star.trim_end();
-        if stable.ends_with("**") {
-            visible.truncate(stable.len());
-        }
-    }
-    let delta = visible.strip_prefix(emitted.as_str())?.to_string();
-    *emitted = visible;
-    (!delta.is_empty()).then_some(delta)
 }
 
 const EXTERNAL_TOOL_TIMEOUT_SECS: u64 = 60;
@@ -3889,7 +3780,7 @@ enum ProcInputOutcome {
 struct LiveToolOutput {
     call_id: String,
     name: String,
-    tx: Option<tokio::sync::mpsc::Sender<AgentEvent>>,
+    tx: Option<LiveOutputSender>,
 }
 
 impl LiveToolOutput {
@@ -3904,7 +3795,7 @@ impl LiveToolOutput {
             text,
         };
         if let Some(tx) = &self.tx {
-            let _ = tx.try_send(event);
+            tx(event);
         } else if let Ok(value) = serde_json::to_value(event) {
             JsonSink::emit_json_line(&value);
         }
@@ -4677,6 +4568,7 @@ fn internal_git_command(cwd: &Path, args: &[&str], filter_drivers: &[String]) ->
     cmd.args(args).current_dir(cwd);
     scrub_git_env_from_std_command(&mut cmd);
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_CONFIG_SYSTEM", null_device)
         .env("GIT_CONFIG_GLOBAL", null_device)
         .env("GIT_ATTR_NOSYSTEM", "1")
@@ -4685,7 +4577,8 @@ fn internal_git_command(cwd: &Path, args: &[&str], filter_drivers: &[String]) ->
 }
 
 fn git_commit_filter_drivers(cwd: &Path) -> std::result::Result<Vec<String>, String> {
-    let args = ["config", "--null", "--name-only", "--list"];
+    // The user-facing commit path has different system/global config sources.
+    let args = ["config", "--includes", "--null", "--name-only", "--list"];
     let mut command = Command::new("git");
     command
         .args(["--no-pager", "--no-optional-locks"])
@@ -4756,17 +4649,39 @@ fn internal_git_filter_drivers_with_timeout(
     cwd: &Path,
     timeout: std::time::Duration,
 ) -> std::result::Result<Vec<String>, String> {
-    let args = ["config", "--null", "--name-only", "--list"];
+    let started = std::time::Instant::now();
+    if let Some(drivers) = git_filter_cache::discover(cwd, timeout)? {
+        return Ok(drivers);
+    }
+    let args = ["config", "--includes", "--null", "--name-only", "--list"];
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err("git config enumeration timed out".to_string());
+    }
     let output = run_internal_command_limited(
         internal_git_command(cwd, &args, &[]),
         "git config --name-only --list",
-        timeout,
+        remaining,
     )?;
     git_filter_drivers_from_output(&output)
 }
 
-fn internal_git_filter_drivers(cwd: &Path) -> std::result::Result<Vec<String>, String> {
-    internal_git_filter_drivers_with_timeout(cwd, internal_git_timeout())
+// Keep hardening for status (index refresh can invoke clean filters) and all
+// unrecognized commands. Exempt only plumbing that does not convert file data.
+fn internal_git_needs_filter_discovery(args: &[&str]) -> bool {
+    !matches!(
+        args.first().copied(),
+        Some(
+            "rev-parse"
+                | "ls-files"
+                | "show-ref"
+                | "for-each-ref"
+                | "update-ref"
+                | "merge-base"
+                | "symbolic-ref"
+                | "config"
+        )
+    )
 }
 
 fn run_internal_git_command_with_timeout(
@@ -4775,7 +4690,11 @@ fn run_internal_git_command_with_timeout(
     timeout: std::time::Duration,
 ) -> std::result::Result<InternalCommandOutput, String> {
     let started = std::time::Instant::now();
-    let filter_drivers = internal_git_filter_drivers_with_timeout(cwd, timeout)?;
+    let filter_drivers = if internal_git_needs_filter_discovery(args) {
+        internal_git_filter_drivers_with_timeout(cwd, timeout)?
+    } else {
+        Vec::new()
+    };
     let remaining = timeout.saturating_sub(started.elapsed());
     if remaining.is_zero() {
         return Err(format!(
@@ -4795,13 +4714,7 @@ pub(crate) fn run_internal_git_command(
     cwd: &Path,
     args: &[&str],
 ) -> std::result::Result<InternalCommandOutput, String> {
-    let filter_drivers = internal_git_filter_drivers(cwd)?;
-    let label = format!("git {}", args.join(" "));
-    run_internal_command_limited(
-        internal_git_command(cwd, args, &filter_drivers),
-        &label,
-        internal_git_timeout(),
-    )
+    run_internal_git_command_with_timeout(cwd, args, internal_git_timeout())
 }
 
 pub(crate) fn run_internal_secret_command(command: &str) -> Option<String> {
@@ -8264,32 +8177,7 @@ fn execute_tool_with_cache_for_context(
         }
         "read_symbol" => {
             let path_str = input["path"].as_str().ok_or("missing path")?;
-            let symbol = input["symbol"]
-                .as_str()
-                .map(str::trim)
-                .filter(|symbol| !symbol.is_empty());
-            if symbol.is_some_and(|symbol| symbol.chars().any(char::is_control)) {
-                return Err("symbol must not contain control characters".to_string());
-            }
-            if symbol.is_some_and(|symbol| symbol.len() > read_symbol::SELECTOR_MAX_BYTES) {
-                return Err(format!(
-                    "symbol exceeds the {} byte limit",
-                    read_symbol::SELECTOR_MAX_BYTES
-                ));
-            }
-            let line = match input["line"].as_u64() {
-                Some(value) => Some(
-                    usize::try_from(value)
-                        .ok()
-                        .filter(|value| *value > 0)
-                        .ok_or("line must be a positive integer")?,
-                ),
-                None if input["line"].is_null() => None,
-                None => return Err("line must be a positive integer".to_string()),
-            };
-            if (symbol.is_some() as usize) + (line.is_some() as usize) != 1 {
-                return Err("provide exactly one of symbol or line".to_string());
-            }
+            let selector = read_symbol::selector(input)?;
             let context = match input["context"].as_u64() {
                 Some(value) if value <= 50 => value as usize,
                 Some(_) => return Err("context must be an integer from 0 through 50".to_string()),
@@ -8310,10 +8198,6 @@ fn execute_tool_with_cache_for_context(
                     error
                 }
             })?;
-            let selector = symbol.map_or_else(
-                || read_symbol::Selector::Line(line.expect("selector checked")),
-                read_symbol::Selector::Symbol,
-            );
             let rust = path
                 .extension()
                 .and_then(|extension| extension.to_str())
@@ -10656,6 +10540,8 @@ fn summarize_call(name: &str, input: &Value) -> String {
                 format!("read_symbol: {symbol} @ {path}")
             } else if let Some(line) = input["line"].as_u64() {
                 format!("read_symbol: line {line} @ {path}")
+            } else if input["outline"].as_bool() == Some(true) {
+                format!("read_symbol: outline @ {path}")
             } else {
                 format!("read_symbol: ? @ {path}")
             }
@@ -12032,7 +11918,7 @@ const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("/session", "alias for /sessions"),
             ("/hooks [reload]", "show hook config or reload from disk"),
             (
-                "/undo [--apply|--list|--repair|<id>]",
+                "/undo [--diff [id]|--apply|--list|--repair|<id>]",
                 "preview, restore, or repair checkpoints",
             ),
             ("/version", "show dext version"),
@@ -14254,13 +14140,13 @@ struct Agent {
     // Session-scoped git HTTPS credential from the masked local prompt.
     // Never serialized, logged, or shown to the model.
     git_credential: Option<LocalGitCredential>,
-    checkpoint_cache: git_checkpoints::RepoRootCache,
     checkpoint_blob_cache: git_checkpoints::UntrackedBlobCache,
     checkpoint_partial_untracked_approved: bool,
     checkpoint_ordinal: usize,
     prompt_scan_cache: Mutex<Option<PromptScanCache>>,
     prompt_scan_epoch: u64,
     image_budget_this_turn: image::ImageBudget,
+    turn_image_cache: Mutex<image::TurnImageCache>,
     // (history len, history chars) at the last session autosave; lets
     // non-critical checkpoints skip rewriting an unchanged transcript.
     last_checkpoint_signature: Option<(usize, usize)>,
@@ -14477,13 +14363,13 @@ impl Agent {
             seat_summary: None,
             privacy: PrivacyPolicy::from_env(),
             git_credential: None,
-            checkpoint_cache: git_checkpoints::RepoRootCache::new(),
             checkpoint_blob_cache: git_checkpoints::UntrackedBlobCache::default(),
             checkpoint_partial_untracked_approved: false,
             checkpoint_ordinal: 0,
             prompt_scan_cache: Mutex::new(None),
             prompt_scan_epoch: 0,
             image_budget_this_turn: image::ImageBudget::default(),
+            turn_image_cache: Mutex::default(),
             last_checkpoint_signature: None,
         })
     }
@@ -15792,7 +15678,6 @@ impl Agent {
         self.shelf_registry = shelves::ShelfRegistry::discover(&self.sandbox_root);
         self.hooks = Hooks::load(&self.sandbox_root);
         self.git_context = git_summary(&self.sandbox_root);
-        self.checkpoint_cache = git_checkpoints::RepoRootCache::new();
         self.checkpoint_blob_cache = git_checkpoints::UntrackedBlobCache::default();
         self.checkpoint_partial_untracked_approved = false;
         self.checkpoint_ordinal = 0;
@@ -16129,7 +16014,7 @@ impl Agent {
                 .as_ref()
                 .map(|runtime| runtime.pack_name.clone())
                 .context("pack runtime UI request has no active runtime")?;
-            let response = self.sink.request_ui(&pack_name, &ui_request);
+            let response = self.sink.request_ui(&pack_name, &ui_request).await;
             if self.interrupt.load(Ordering::SeqCst) {
                 bail!("pack runtime UI request interrupted");
             }
@@ -16414,7 +16299,7 @@ impl Agent {
         if !git_checkpoints::tool_needs_checkpoint(name, input) {
             return Ok(());
         }
-        let Some(git_root) = self.checkpoint_cache.get(&self.sandbox_root)? else {
+        let Some(git_root) = git_checkpoints::repo_root(&self.sandbox_root)? else {
             return Ok(());
         };
         let paths_hint: Vec<String> = input["path"]
@@ -17318,6 +17203,7 @@ impl Agent {
         let valid_ids = Self::tool_use_ids_in_messages(history);
         let interrupt = Some(self.interrupt.as_ref());
         let current_image_target = self.image_disclosure_target();
+        let image_cache = &self.turn_image_cache;
         let mut image_budget = image::ImageBudget::default();
         let mut msgs = vec![OaiMessage {
             role: "system".to_string(),
@@ -17387,7 +17273,12 @@ impl Agent {
                             message_index,
                             current_turn_start,
                         ) {
-                            match active_image_wire(&reference, interrupt, &mut image_budget) {
+                            match active_image_wire_cached(
+                                &reference,
+                                interrupt,
+                                &mut image_budget,
+                                image_cache,
+                            ) {
                                 Ok((media_type, data)) => json!([
                                     {"type": "text", "text": "Approved workspace image"},
                                     {"type": "image_url", "image_url": {"url": format!("data:{media_type};base64,{data}")}}
@@ -17521,6 +17412,7 @@ impl Agent {
         let valid_ids = Self::tool_use_ids_in_messages(history);
         let interrupt = Some(self.interrupt.as_ref());
         let current_image_target = self.image_disclosure_target();
+        let image_cache = &self.turn_image_cache;
         let mut image_budget = image::ImageBudget::default();
         let mut items = Vec::new();
         let mut msg_counter = 0usize;
@@ -17591,7 +17483,12 @@ impl Agent {
                             message_index,
                             current_turn_start,
                         ) {
-                            match active_image_wire(&reference, interrupt, &mut image_budget) {
+                            match active_image_wire_cached(
+                                &reference,
+                                interrupt,
+                                &mut image_budget,
+                                image_cache,
+                            ) {
                                 Ok((media_type, data)) => json!([{
                                     "type": "input_image",
                                     "image_url": format!("data:{media_type};base64,{data}"),
@@ -17940,11 +17837,12 @@ impl Agent {
                     self.kimi_model_allows_empty_thinking_signature(),
                 );
                 let prompt_cache_enabled = self.model_supports_prompt_cache();
-                let mut messages = anthropic_wire_messages(
+                let mut messages = anthropic_wire_messages_cached(
                     &messages,
                     prompt_cache_enabled,
                     &self.image_disclosure_target(),
                     Some(self.interrupt.as_ref()),
+                    &self.turn_image_cache,
                 )?;
                 append_runtime_env_block(&mut messages, sys_env);
                 let system = system_blocks_with_cache_control(sys_blocks, prompt_cache_enabled);
@@ -19322,12 +19220,14 @@ impl Agent {
     ) -> Result<()> {
         self.interrupt.store(false, Ordering::SeqCst);
         self.image_budget_this_turn = image::ImageBudget::default();
+        self.turn_image_cache = Mutex::default();
         // Invalidate prior image grants even when auth refresh fails before history changes.
         self.prompt_scan_epoch = self.prompt_scan_epoch.wrapping_add(1);
         self.begin_provider_turn();
         self.sink.emit(AgentEvent::TurnStart);
         self.append_latest_log("chat_start", &format!("chars={}", user_input.len()));
         let result = self.chat_inner(user_input, explicit_pack).await;
+        self.turn_image_cache = Mutex::default();
         if result.is_err() {
             self.settle_background("turn_error_or_interrupt").await;
             let interrupted = self.interrupt.load(Ordering::SeqCst);
@@ -21558,85 +21458,124 @@ fn format_preview(p: &mutation_preview::MutationPreview) -> String {
     out
 }
 
+enum UndoAction<'a> {
+    List,
+    Preview {
+        selector: Option<&'a str>,
+        expand: bool,
+    },
+    Restore {
+        selector: Option<&'a str>,
+        mode: git_checkpoints::RestoreMode,
+    },
+    Repair,
+    Prune,
+}
+
+fn parse_undo_action<'a>(args: &[&'a str], cli: bool) -> Option<UndoAction<'a>> {
+    use git_checkpoints::RestoreMode;
+    let selector = |value: &str| {
+        !value.is_empty()
+            && !value.starts_with('-')
+            && !matches!(value, "list" | "repair" | "prune")
+    };
+    Some(match args {
+        [] if cli => UndoAction::List,
+        ["--list" | "list"] => UndoAction::List,
+        [] | ["--preview"] => UndoAction::Preview {
+            selector: None,
+            expand: false,
+        },
+        ["--diff"] => UndoAction::Preview {
+            selector: None,
+            expand: true,
+        },
+        ["--preview" | "--diff", id] if selector(id) => UndoAction::Preview {
+            selector: Some(id),
+            expand: args[0] == "--diff",
+        },
+        ["--repair" | "repair"] => UndoAction::Repair,
+        ["--prune" | "prune"] => UndoAction::Prune,
+        ["--apply"] => UndoAction::Restore {
+            selector: None,
+            mode: RestoreMode::Worktree,
+        },
+        [id, "--apply"] if selector(id) => UndoAction::Restore {
+            selector: Some(id),
+            mode: RestoreMode::Worktree,
+        },
+        ["--apply", id] if cli && selector(id) => UndoAction::Restore {
+            selector: Some(id),
+            mode: RestoreMode::Worktree,
+        },
+        ["--reset-head"] if cli => UndoAction::Restore {
+            selector: None,
+            mode: RestoreMode::ResetHead,
+        },
+        ["--reset-head", id] | [id, "--reset-head"] if cli && selector(id) => UndoAction::Restore {
+            selector: Some(id),
+            mode: RestoreMode::ResetHead,
+        },
+        [id] if selector(id) => UndoAction::Preview {
+            selector: Some(id),
+            expand: false,
+        },
+        _ => return None,
+    })
+}
+
+fn run_undo_action(root: &Path, action: UndoAction<'_>, limit: usize) -> Result<String, String> {
+    match action {
+        UndoAction::List => {
+            let checkpoints = git_checkpoints::list_checkpoints_read_only(root, limit)?;
+            if checkpoints.is_empty() {
+                return Ok("no checkpoints".to_string());
+            }
+            Ok(checkpoints
+                .iter()
+                .map(|cp| format!("{}  {}  {}", cp.id, cp.tool_name, cp.paths_hint.join(",")))
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        UndoAction::Preview { selector, expand } => {
+            git_checkpoints::preview_undo(root, selector, expand)
+        }
+        UndoAction::Restore { selector, mode } => {
+            let target = match selector {
+                Some(id) => git_checkpoints::find_checkpoint(root, id)?
+                    .ok_or_else(|| format!("checkpoint not found: {id}"))?,
+                None => git_checkpoints::latest_checkpoint(root)?
+                    .ok_or_else(|| "no checkpoints".to_string())?,
+            };
+            git_checkpoints::restore_worktree(root, &target, mode)
+        }
+        UndoAction::Repair => git_checkpoints::repair(root),
+        UndoAction::Prune => git_checkpoints::prune(root, None, None),
+    }
+}
+
 fn handle_undo_cli(args: &[String], root: &Path) -> i32 {
-    if args.is_empty() || args.iter().any(|a| a == "--list" || a == "list") {
-        match git_checkpoints::list_checkpoints(root, 20) {
-            Ok(cps) if cps.is_empty() => println!("no checkpoints"),
-            Ok(cps) => {
-                for cp in &cps {
-                    println!("{}  {}  {}", cp.id, cp.tool_name, cp.paths_hint.join(","));
-                }
-            }
-            Err(e) => {
-                eprintln!("error: {e}");
-                return 1;
-            }
-        }
+    let fields = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if matches!(fields.as_slice(), ["--help" | "-h"]) {
+        println!(
+            "usage: dext undo [--list|--preview [id]|--diff [id]|--apply [id]|--reset-head [id]|--repair|--prune]"
+        );
         return 0;
     }
-    if args.iter().any(|a| a == "--repair" || a == "repair") {
-        match git_checkpoints::repair(root) {
-            Ok(msg) => println!("{msg}"),
-            Err(e) => {
-                eprintln!("error: {e}");
-                return 1;
-            }
-        }
-        return 0;
-    }
-    if args.iter().any(|a| a == "--prune" || a == "prune") {
-        match git_checkpoints::prune(root, None, None) {
-            Ok(msg) => println!("{msg}"),
-            Err(e) => {
-                eprintln!("error: {e}");
-                return 1;
-            }
-        }
-        return 0;
-    }
-    let apply = args.iter().any(|a| a == "--apply");
-    let reset = args.iter().any(|a| a == "--reset-head");
-    let id_arg = args.iter().find(|a| !a.starts_with('-'));
-    let target = if let Some(id) = id_arg {
-        match git_checkpoints::find_checkpoint(root, id) {
-            Ok(Some(cp)) => cp,
-            Ok(None) => {
-                eprintln!("checkpoint not found: {id}");
-                return 1;
-            }
-            Err(e) => {
-                eprintln!("error: {e}");
-                return 1;
-            }
-        }
-    } else {
-        match git_checkpoints::latest_checkpoint(root) {
-            Ok(Some(cp)) => cp,
-            Ok(None) => {
-                eprintln!("no checkpoints");
-                return 1;
-            }
-            Err(e) => {
-                eprintln!("error: {e}");
-                return 1;
-            }
-        }
+    let Some(action) = parse_undo_action(&fields, true) else {
+        eprintln!("invalid undo arguments; see dext undo --help");
+        return 2;
     };
-    let mode = if reset {
-        git_checkpoints::RestoreMode::ResetHead
-    } else if apply {
-        git_checkpoints::RestoreMode::Worktree
-    } else {
-        git_checkpoints::RestoreMode::Preview
-    };
-    match git_checkpoints::restore_worktree(root, &target, mode) {
-        Ok(msg) => println!("{msg}"),
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
+    match run_undo_action(root, action, 20) {
+        Ok(message) => {
+            println!("{}", git_checkpoints::redact_undo_output(&message));
+            0
+        }
+        Err(error) => {
+            eprintln!("error: {}", git_checkpoints::redact_undo_output(&error));
+            1
         }
     }
-    0
 }
 
 fn handle_checkpoint_cli(args: &[String], root: &Path) -> i32 {
@@ -24211,116 +24150,22 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
             );
         }
         "undo" => {
-            let mut parts = arg.splitn(2, char::is_whitespace);
-            let first = parts.next().unwrap_or("");
-            let second = parts.next().unwrap_or("").trim();
-            if first == "--list" || first == "list" {
-                match git_checkpoints::list_checkpoints(&agent.sandbox_root, 10) {
-                    Ok(cps) if cps.is_empty() => {
-                        let _ = writeln!(w, "no checkpoints");
+            let fields = arg.split_whitespace().collect::<Vec<_>>();
+            if let Some(action) = parse_undo_action(&fields, false) {
+                match run_undo_action(&agent.sandbox_root, action, 10) {
+                    Ok(message) => {
+                        let _ = writeln!(w, "{}", git_checkpoints::redact_undo_output(&message));
                     }
-                    Ok(cps) => {
-                        for cp in &cps {
-                            let _ = writeln!(
-                                w,
-                                "{}  {}  {}",
-                                cp.id,
-                                cp.tool_name,
-                                cp.paths_hint.join(",")
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        let _ = writeln!(w, "error: {e}");
-                    }
-                }
-            } else if first == "--repair" || first == "repair" {
-                match git_checkpoints::repair(&agent.sandbox_root) {
-                    Ok(msg) => {
-                        let _ = writeln!(w, "{msg}");
-                    }
-                    Err(e) => {
-                        let _ = writeln!(w, "error: {e}");
-                    }
-                }
-            } else if first == "--prune" || first == "prune" {
-                match git_checkpoints::prune(&agent.sandbox_root, None, None) {
-                    Ok(msg) => {
-                        let _ = writeln!(w, "{msg}");
-                    }
-                    Err(e) => {
-                        let _ = writeln!(w, "error: {e}");
-                    }
-                }
-            } else if first == "--apply" {
-                match git_checkpoints::latest_checkpoint(&agent.sandbox_root) {
-                    Ok(Some(cp)) => {
-                        match git_checkpoints::restore_worktree(
-                            &agent.sandbox_root,
-                            &cp,
-                            git_checkpoints::RestoreMode::Worktree,
-                        ) {
-                            Ok(msg) => {
-                                let _ = writeln!(w, "{msg}");
-                            }
-                            Err(e) => {
-                                let _ = writeln!(w, "error: {e}");
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        let _ = writeln!(w, "no checkpoints");
-                    }
-                    Err(e) => {
-                        let _ = writeln!(w, "error: {e}");
-                    }
-                }
-            } else if !first.is_empty() && first != "--preview" {
-                // Specific checkpoint id
-                let apply = second == "--apply";
-                match git_checkpoints::find_checkpoint(&agent.sandbox_root, first) {
-                    Ok(Some(cp)) => {
-                        let mode = if apply {
-                            git_checkpoints::RestoreMode::Worktree
-                        } else {
-                            git_checkpoints::RestoreMode::Preview
-                        };
-                        match git_checkpoints::restore_worktree(&agent.sandbox_root, &cp, mode) {
-                            Ok(msg) => {
-                                let _ = writeln!(w, "{msg}");
-                            }
-                            Err(e) => {
-                                let _ = writeln!(w, "error: {e}");
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        let _ = writeln!(w, "checkpoint not found: {first}");
-                    }
-                    Err(e) => {
-                        let _ = writeln!(w, "error: {e}");
+                    Err(error) => {
+                        let _ =
+                            writeln!(w, "error: {}", git_checkpoints::redact_undo_output(&error));
                     }
                 }
             } else {
-                // Default: preview latest
-                match git_checkpoints::latest_checkpoint(&agent.sandbox_root) {
-                    Ok(Some(cp)) => {
-                        match git_checkpoints::preview_restore(&agent.sandbox_root, &cp) {
-                            Ok(msg) => {
-                                let _ = writeln!(w, "{msg}");
-                            }
-                            Err(e) => {
-                                let _ = writeln!(w, "error: {e}");
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        let _ = writeln!(w, "no checkpoints");
-                    }
-                    Err(e) => {
-                        let _ = writeln!(w, "error: {e}");
-                    }
-                }
+                let _ = writeln!(
+                    w,
+                    "usage: /undo [--diff [id]|--preview [id]|--apply|<id> --apply|--list|--repair|--prune]"
+                );
             }
         }
         _ => {
@@ -26240,8 +26085,10 @@ async fn agent_main() -> Result<()> {
         println!("       dext checkpoint repair  quarantine invalid checkpoint metadata safely");
         println!("       dext undo --list      list recent Dext checkpoints");
         println!("       dext undo --repair    quarantine an invalid checkpoint manifest");
-        println!("       dext undo --preview <id>  non-interactive preview");
-        println!("       dext undo --apply <id>   non-interactive apply");
+        println!("       dext undo --preview [id]  read-only checkpoint diffstat");
+        println!("       dext undo --diff [id]     expand the read-only unified diff");
+        println!("       dext undo --apply [id]  restore worktree paths without moving HEAD");
+        println!("       dext undo --reset-head [id]  reset HEAD, index, and tracked worktree");
         println!("       dext                  interactive REPL (or reads stdin if piped)");
         println!(
             "env:   DEXT_PROVIDER, DEXT_PROFILE, DEXT_MODEL, DEXT_MODEL_<PROVIDER>, DEXT_MODEL_FORCE=1, DEXT_BASE_URL, DEXT_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, CHATGPT_ACCESS_TOKEN, ZAI_API_KEY, ANTHROPIC_BASE_URL, OPENAI_BASE_URL, DEXT_SYSTEM, DEXT_EXTERNAL_TIMEOUT_SECS, DEXT_BASH_TIMEOUT_SECS, DEXT_HOOK_TIMEOUT_SECS, DEXT_SESSIONS_DIR, DEXT_LOGS_DIR, DEXT_LOG_ARCHIVES (0-16 rotated archives of latest.log; default 0 keeps truncation-only), DEXT_APPROVAL=ask|auto-read|auto-write|never|always, DEXT_TRUST=1 as an alias for approval=always, DEXT_PRIVACY=0 to disable output redaction or DEXT_PRIVACY=strict to block sensitive-looking native read paths, DEXT_INHERIT_TOOL_CREDENTIALS=1 to explicitly pass provider API credentials to tool subprocesses, DEXT_NO_TUI=1, DEXT_THINKING_EFFORT=off|minimal|low|medium|high|xhigh|max, DEXT_REASONING_MODE=standard|pro, DEXT_CONTEXT_MODE=standard|frugal, DEXT_BACKGROUND_COMPACT=0|1 (startup default; default 1, saved session and CLI override it), DEXT_TOOLSET=default|full, DEXT_TOOL_PROFILE=lean|full, DEXT_MUTATION_PREVIEW=off|simple|git, DEXT_BUDGET_CAP, DEXT_SANDBOX_PROFILE, DEXT_SHELVES_DIR"
@@ -26292,7 +26139,7 @@ async fn agent_main() -> Result<()> {
     let one_shot_task = read_one_shot_task(&opts, &mut io::stdin())?;
     // Handed to the ndjson stdin reader once the loop starts (ndjson only).
     let mut permission_tx: Option<std::sync::mpsc::SyncSender<PermissionReply>> = None;
-    let mut ui_tx: Option<std::sync::mpsc::SyncSender<UiReply>> = None;
+    let mut ui_tx: Option<tokio::sync::mpsc::Sender<UiReply>> = None;
     let mut ndjson_permissions_ready = None;
     let mut ndjson_ui_ready = None;
     let mut ndjson_ui_capabilities = None;
@@ -26357,7 +26204,7 @@ async fn agent_main() -> Result<()> {
             ndjson_permissions_ready = Some(bridge.ready.clone());
             sink = sink.with_permission_bridge(bridge);
             permission_tx = Some(tx);
-            let (tx, rx) = std::sync::mpsc::sync_channel::<UiReply>(1);
+            let (tx, rx) = tokio::sync::mpsc::channel::<UiReply>(1);
             let bridge = UiBridge::new(rx, agent.interrupt.clone());
             bridge.ready.store(false, Ordering::SeqCst);
             ndjson_ui_ready = Some(bridge.ready.clone());

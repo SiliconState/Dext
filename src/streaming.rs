@@ -1,5 +1,6 @@
 use crate::provider::RequestContract;
-use crate::{Block, Usage, normalize_reasoning_summary_text, reasoning_summary_stream_delta};
+use crate::reasoning_summary::ReasoningSummary;
+use crate::{Block, Usage};
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,6 +9,9 @@ pub(crate) use crate::sse::{SseDecoder, SseFrame};
 
 const TOOL_ARGUMENT_BUFFER_CAP: usize = 256_000;
 const REASONING_BUFFER_CAP: usize = 4 * 1024 * 1024;
+const TEXT_BUFFER_CAP: usize = crate::PROVIDER_JSON_BODY_CAP;
+// High-effort Messages signatures can exceed 256 KiB in a single event.
+const OPAQUE_REASONING_CAP: usize = crate::PROVIDER_JSON_BODY_CAP;
 
 pub(crate) fn sse_event_cap(contract: RequestContract) -> usize {
     // Responses terminals include full output snapshots and opaque reasoning items;
@@ -48,7 +52,7 @@ pub(crate) struct ProviderStreamParser {
 enum ProviderState {
     Anthropic(AnthropicState),
     OpenAi(OpenAiState),
-    ChatGpt(ChatGptState),
+    ChatGpt(Box<ChatGptState>),
 }
 
 #[derive(Default)]
@@ -60,6 +64,8 @@ struct AnthropicState {
     message_stopped: bool,
     unknown_events: usize,
     thinking_bytes: usize,
+    text_bytes: usize,
+    opaque_bytes: usize,
 }
 
 #[derive(Default)]
@@ -69,6 +75,7 @@ struct AnthropicBlock {
     id: String,
     name: String,
     input_json: Option<String>,
+    input_json_streamed: bool,
     thinking_signature: Option<String>,
     redacted_data: String,
     stopped: bool,
@@ -92,7 +99,8 @@ struct OpenAiState {
 struct ChatGptState {
     text: String,
     reasoning: String,
-    reasoning_emitted: String,
+    reasoning_raw_bytes: usize,
+    reasoning_summary: ReasoningSummary,
     text_in_progress: bool,
     reasoning_in_progress: bool,
     reasoning_items: BTreeMap<String, Value>,
@@ -105,6 +113,31 @@ struct ChatGptState {
     unknown_events: usize,
     completed: bool,
     response_reconciled: bool,
+}
+
+impl ChatGptState {
+    fn push_reasoning(
+        &mut self,
+        contract: RequestContract,
+        event: &str,
+        raw: &str,
+        updates: &mut Vec<StreamUpdate>,
+    ) -> Result<()> {
+        charge_buffer(
+            contract,
+            event,
+            "reasoning summary",
+            &mut self.reasoning_raw_bytes,
+            raw.len(),
+            REASONING_BUFFER_CAP,
+        )?;
+        let visible = self.reasoning_summary.push(raw);
+        if !visible.is_empty() {
+            self.reasoning.push_str(&visible);
+            updates.push(StreamUpdate::ThinkingDelta(visible));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -126,7 +159,7 @@ impl ProviderStreamParser {
                 ..OpenAiState::default()
             }),
             RequestContract::OpenAiResponses | RequestContract::ChatGptResponses => {
-                ProviderState::ChatGpt(ChatGptState::default())
+                ProviderState::ChatGpt(Box::default())
             }
         };
         Self { contract, state }
@@ -160,7 +193,7 @@ impl ProviderStreamParser {
         match self.state {
             ProviderState::Anthropic(state) => finish_anthropic(self.contract, state),
             ProviderState::OpenAi(state) => finish_openai(self.contract, state),
-            ProviderState::ChatGpt(state) => finish_chatgpt(self.contract, state),
+            ProviderState::ChatGpt(state) => finish_chatgpt(self.contract, *state),
         }
     }
 }
@@ -327,6 +360,26 @@ fn append_capped(
     Ok(())
 }
 
+fn charge_buffer(
+    contract: RequestContract,
+    event: &str,
+    field: &str,
+    total: &mut usize,
+    incoming: usize,
+    cap: usize,
+) -> Result<()> {
+    let next = total.saturating_add(incoming);
+    if next > cap {
+        return Err(protocol_error(
+            contract,
+            event,
+            &format!("{field} exceeded {cap} bytes"),
+        ));
+    }
+    *total = next;
+    Ok(())
+}
+
 fn append_reasoning_capped(
     contract: RequestContract,
     event: &str,
@@ -465,15 +518,23 @@ fn parse_anthropic_frame(
             };
             match kind.as_str() {
                 "text" => {
-                    block.text = string(
+                    let text = string(
                         contract,
                         event,
                         content
                             .get("text")
                             .ok_or_else(|| protocol_error(contract, event, "missing text"))?,
                         "content_block.text",
-                    )?
-                    .to_string();
+                    )?;
+                    charge_buffer(
+                        contract,
+                        event,
+                        "content_block.text",
+                        &mut state.text_bytes,
+                        text.len(),
+                        TEXT_BUFFER_CAP,
+                    )?;
+                    block.text.push_str(text);
                 }
                 "thinking" => {
                     block.text = string(
@@ -502,17 +563,35 @@ fn parse_anthropic_frame(
                         content.get("signature"),
                         "content_block.signature",
                     )?;
+                    if let Some(signature) = &block.thinking_signature {
+                        charge_buffer(
+                            contract,
+                            event,
+                            "content_block.signature",
+                            &mut state.opaque_bytes,
+                            signature.len(),
+                            OPAQUE_REASONING_CAP,
+                        )?;
+                    }
                 }
                 "redacted_thinking" => {
-                    block.redacted_data = string(
+                    let data = string(
                         contract,
                         event,
                         content.get("data").ok_or_else(|| {
                             protocol_error(contract, event, "missing redacted data")
                         })?,
                         "content_block.data",
-                    )?
-                    .to_string();
+                    )?;
+                    charge_buffer(
+                        contract,
+                        event,
+                        "content_block.data",
+                        &mut state.opaque_bytes,
+                        data.len(),
+                        OPAQUE_REASONING_CAP,
+                    )?;
+                    block.redacted_data.push_str(data);
                 }
                 "tool_use" => {
                     block.id = nonempty_string(
@@ -537,7 +616,15 @@ fn parse_anthropic_frame(
                         .get("input")
                         .ok_or_else(|| protocol_error(contract, event, "missing tool input"))?;
                     object(contract, event, input, "content_block.input")?;
-                    block.input_json = Some(input.to_string());
+                    let encoded = input.to_string();
+                    if encoded.len() > TOOL_ARGUMENT_BUFFER_CAP {
+                        return Err(protocol_error(
+                            contract,
+                            event,
+                            "tool arguments exceeded buffer cap",
+                        ));
+                    }
+                    block.input_json = Some(encoded);
                 }
                 _ => {}
             }
@@ -595,6 +682,14 @@ fn parse_anthropic_frame(
                             .ok_or_else(|| protocol_error(contract, event, "missing delta.text"))?,
                         "delta.text",
                     )?;
+                    charge_buffer(
+                        contract,
+                        event,
+                        "delta.text",
+                        &mut state.text_bytes,
+                        text.len(),
+                        TEXT_BUFFER_CAP,
+                    )?;
                     block.text.push_str(text);
                     updates.push(StreamUpdate::TextDelta(text.to_string()));
                 }
@@ -621,17 +716,26 @@ fn parse_anthropic_frame(
                 }
                 "signature_delta" => {
                     require_block_kind(contract, event, block, "thinking")?;
-                    block.thinking_signature = Some(
-                        string(
-                            contract,
-                            event,
-                            delta.get("signature").ok_or_else(|| {
-                                protocol_error(contract, event, "missing delta.signature")
-                            })?,
-                            "delta.signature",
-                        )?
-                        .to_string(),
-                    );
+                    let fragment = string(
+                        contract,
+                        event,
+                        delta.get("signature").ok_or_else(|| {
+                            protocol_error(contract, event, "missing delta.signature")
+                        })?,
+                        "delta.signature",
+                    )?;
+                    charge_buffer(
+                        contract,
+                        event,
+                        "delta.signature",
+                        &mut state.opaque_bytes,
+                        fragment.len(),
+                        OPAQUE_REASONING_CAP,
+                    )?;
+                    block
+                        .thinking_signature
+                        .get_or_insert_with(String::new)
+                        .push_str(fragment);
                 }
                 "redacted_thinking_delta" | "data_delta" => {
                     require_block_kind(contract, event, block, "redacted_thinking")?;
@@ -642,6 +746,14 @@ fn parse_anthropic_frame(
                             .get("data")
                             .ok_or_else(|| protocol_error(contract, event, "missing delta.data"))?,
                         "delta.data",
+                    )?;
+                    charge_buffer(
+                        contract,
+                        event,
+                        "delta.data",
+                        &mut state.opaque_bytes,
+                        value.len(),
+                        OPAQUE_REASONING_CAP,
                     )?;
                     block.redacted_data.push_str(value);
                 }
@@ -656,13 +768,14 @@ fn parse_anthropic_frame(
                         "delta.partial_json",
                     )?;
                     let target = block.input_json.get_or_insert_default();
-                    if target.trim() == "{}" {
+                    if !block.input_json_streamed && target == "{}" {
                         if fragment.trim().is_empty() {
                             return Ok(updates);
                         }
                         target.clear();
                     }
                     append_capped(contract, event, "tool arguments", target, fragment)?;
+                    block.input_json_streamed = true;
                 }
                 _ => state.unknown_events = state.unknown_events.saturating_add(1),
             }
@@ -935,6 +1048,15 @@ fn parse_openai_frame(
                 && !content.is_null()
             {
                 let content = string(contract, "chunk", content, "delta.content")?;
+                let mut total = state.text.len();
+                charge_buffer(
+                    contract,
+                    "chunk",
+                    "delta.content",
+                    &mut total,
+                    content.len(),
+                    TEXT_BUFFER_CAP,
+                )?;
                 state.text.push_str(content);
                 updates.push(StreamUpdate::TextDelta(content.to_string()));
             }
@@ -1135,6 +1257,15 @@ fn parse_chatgpt_frame(
                     .ok_or_else(|| protocol_error(contract, event, "missing delta"))?,
                 "delta",
             )?;
+            let mut total = state.text.len();
+            charge_buffer(
+                contract,
+                event,
+                "text",
+                &mut total,
+                delta.len(),
+                TEXT_BUFFER_CAP,
+            )?;
             state.text.push_str(delta);
             state.text_in_progress = true;
             updates.push(StreamUpdate::TextDelta(delta.to_string()));
@@ -1148,6 +1279,15 @@ fn parse_chatgpt_frame(
                         .get("text")
                         .ok_or_else(|| protocol_error(contract, event, "missing text"))?,
                     "text",
+                )?;
+                let mut total = state.text.len();
+                charge_buffer(
+                    contract,
+                    event,
+                    "text",
+                    &mut total,
+                    text.len(),
+                    TEXT_BUFFER_CAP,
                 )?;
                 state.text.push_str(text);
                 updates.push(StreamUpdate::TextDelta(text.to_string()));
@@ -1165,16 +1305,11 @@ fn parse_chatgpt_frame(
                     .ok_or_else(|| protocol_error(contract, event, "missing delta"))?,
                 "delta",
             )?;
-            append_reasoning_capped(contract, event, "delta", &mut state.reasoning, delta)?;
+            state.push_reasoning(contract, event, delta, &mut updates)?;
             state.reasoning_in_progress = true;
-            if let Some(visible) =
-                reasoning_summary_stream_delta(&state.reasoning, &mut state.reasoning_emitted)
-            {
-                updates.push(StreamUpdate::ThinkingDelta(visible));
-            }
         }
         "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
-            if state.reasoning.is_empty() {
+            if state.reasoning_raw_bytes == 0 {
                 let text = string(
                     contract,
                     event,
@@ -1183,12 +1318,7 @@ fn parse_chatgpt_frame(
                         .ok_or_else(|| protocol_error(contract, event, "missing text"))?,
                     "text",
                 )?;
-                append_reasoning_capped(contract, event, "text", &mut state.reasoning, text)?;
-                if let Some(visible) =
-                    reasoning_summary_stream_delta(&state.reasoning, &mut state.reasoning_emitted)
-                {
-                    updates.push(StreamUpdate::ThinkingDelta(visible));
-                }
+                state.push_reasoning(contract, event, text, &mut updates)?;
             } else if let Some(text) = data_object.get("text") {
                 string(contract, event, text, "text")?;
             }
@@ -1574,10 +1704,11 @@ fn parse_chatgpt_frame(
                     updates.push(StreamUpdate::TextPreviewDiscarded);
                 }
                 let discard_thinking_preview = state.reasoning_in_progress
-                    || (discard_all_response_content && !state.reasoning.is_empty());
+                    || (discard_all_response_content && state.reasoning_raw_bytes != 0);
                 if discard_thinking_preview {
                     state.reasoning.clear();
-                    state.reasoning_emitted.clear();
+                    state.reasoning_raw_bytes = 0;
+                    state.reasoning_summary = ReasoningSummary::default();
                     state.reasoning_in_progress = false;
                     updates.push(StreamUpdate::ThinkingBlockComplete(String::new()));
                     updates.push(StreamUpdate::ThinkingPreviewDiscarded);
@@ -1709,14 +1840,12 @@ fn finish_chatgpt(contract: RequestContract, mut state: ChatGptState) -> Result<
             blocks.push(Block::ResponsesReasoning { item });
         }
     }
+    state.reasoning.push_str(&state.reasoning_summary.finish());
     if !state.reasoning.is_empty() {
-        let reasoning = normalize_reasoning_summary_text(&state.reasoning);
-        if !reasoning.is_empty() {
-            blocks.push(Block::Thinking {
-                text: reasoning,
-                signature: None,
-            });
-        }
+        blocks.push(Block::Thinking {
+            text: state.reasoning,
+            signature: None,
+        });
     }
     if !state.text.is_empty() {
         blocks.push(Block::Text { text: state.text });
@@ -2103,6 +2232,42 @@ mod tests {
             parsed.blocks.as_slice(),
             [Block::ToolUse { input, .. }] if input == &serde_json::json!({"path": "README.md"})
         ));
+    }
+
+    #[test]
+    fn anthropic_streamed_empty_object_is_not_a_second_placeholder() {
+        for (tail, expected) in [
+            ("  ", Some(serde_json::json!({}))),
+            ("{\"path\":\"README.md\"}", None),
+        ] {
+            let mut parser = ProviderStreamParser::new(RequestContract::AnthropicMessages, false);
+            for data in [
+                serde_json::json!({"type":"message_start","message":{}}),
+                serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"read_file","input":{}}}),
+                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":tail}}),
+                serde_json::json!({"type":"content_block_stop","index":0}),
+                serde_json::json!({"type":"message_stop"}),
+            ] {
+                parser
+                    .push_frame(SseFrame {
+                        event: None,
+                        data: Some(data.to_string()),
+                    })
+                    .unwrap();
+            }
+            match expected {
+                Some(expected) => assert!(matches!(parser.finish().unwrap().blocks.as_slice(),
+                    [Block::ToolUse { input, .. }] if *input == expected)),
+                None => assert!(
+                    parser
+                        .finish()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("malformed arguments")
+                ),
+            }
+        }
     }
 
     #[test]
@@ -2860,7 +3025,7 @@ mod tests {
     #[test]
     fn anthropic_large_signature_frames_preserve_thinking_signature() {
         let contract = RequestContract::AnthropicMessages;
-        let signature = "s".repeat(300_000);
+        let signature = format!("{}tail", "s".repeat(300_000));
         let frames = [
             (
                 "message_start",
@@ -2874,7 +3039,12 @@ mod tests {
             (
                 "content_block_delta",
                 serde_json::json!({"type":"content_block_delta","index":0,
-                "delta":{"type":"signature_delta","signature":signature}}),
+                "delta":{"type":"signature_delta","signature":&signature[..300_000]}}),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"signature_delta","signature":"tail"}}),
             ),
             (
                 "content_block_stop",

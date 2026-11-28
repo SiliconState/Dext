@@ -180,11 +180,16 @@ impl ChildProcessTree {
                 JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
                 SetInformationJobObject,
             },
+            System::Threading::TerminateProcess,
         };
 
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if job.is_null() {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            unsafe {
+                TerminateProcess(process, 1);
+            }
+            return Err(error);
         }
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -199,6 +204,7 @@ impl ChildProcessTree {
         if configured == 0 {
             let error = io::Error::last_os_error();
             unsafe {
+                TerminateProcess(process, 1);
                 CloseHandle(job);
             }
             return Err(error);
@@ -206,12 +212,14 @@ impl ChildProcessTree {
         if unsafe { AssignProcessToJobObject(job, process) } == 0 {
             let error = io::Error::last_os_error();
             unsafe {
+                TerminateProcess(process, 1);
                 CloseHandle(job);
             }
             return Err(error);
         }
         if let Err(error) = resume_windows_process(pid) {
             unsafe {
+                TerminateProcess(process, 1);
                 CloseHandle(job);
             }
             return Err(error);
@@ -221,17 +229,13 @@ impl ChildProcessTree {
 
     pub(crate) fn terminate_after_root_exit(&self) {
         #[cfg(unix)]
-        {
-            signal_process_group(self.pid, libc::SIGTERM);
+        if self.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
             signal_process_group(self.pid, libc::SIGKILL);
         }
         #[cfg(windows)]
         unsafe {
             windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job as _, 1);
         }
-        #[cfg(unix)]
-        self.armed
-            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn terminate_std_child(&self, child: &mut std::process::Child) {

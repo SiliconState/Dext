@@ -1,3 +1,4 @@
+use crate::ui_bridge::contains_unsafe_runtime_control;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -758,11 +759,6 @@ pub(crate) fn validate_pending_continuations(prompts: &[(String, u64)]) -> Resul
     Ok(())
 }
 
-fn contains_unsafe_runtime_control(text: &str, multiline: bool) -> bool {
-    text.chars()
-        .any(|ch| ch.is_control() && !(multiline && matches!(ch, '\n' | '\t')))
-}
-
 fn validate_response(response: &RuntimeResponse) -> Result<()> {
     if response.version != RUNTIME_PROTOCOL_VERSION {
         bail!(
@@ -856,11 +852,16 @@ pub(crate) async fn invoke(
     sandbox_profile: SandboxProfile,
 ) -> Result<RuntimeInvocation> {
     validate_runtime_state(&runtime.state)?;
-    let executable_sha256 = sha256_regular_bounded(
-        &runtime.executable,
-        RUNTIME_EXECUTABLE_CAP,
-        "pack runtime executable",
-    )?;
+    let executable = runtime.executable.clone();
+    let executable_sha256 = tokio::task::spawn_blocking(move || {
+        sha256_regular_bounded(
+            &executable,
+            RUNTIME_EXECUTABLE_CAP,
+            "pack runtime executable",
+        )
+    })
+    .await
+    .context("hashing pack runtime executable")??;
     if executable_sha256 != runtime.executable_sha256 {
         bail!("pack runtime executable changed after activation; reactivate the pack to review it");
     }
