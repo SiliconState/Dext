@@ -21,6 +21,8 @@ rejected before reading stdin. Invoke packs with a `/pack run …` control frame
   one-shot stream-json mode too. Hosts must drain stdout and bound retained output.
   Credential-bearing runtime helpers still suppress live output; ordinary bash
   chunks may contain sensitive data and are not a secret-scrubbing boundary.
+  Opted-in pack runtimes reuse this event with `stream: "progress"` and at
+  most four host-labeled phase updates. These do not signal tool completion.
 - Unknown events and unknown fields must be ignored by hosts; new ones may be
   added in a minor version.
 

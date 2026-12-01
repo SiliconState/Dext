@@ -549,6 +549,7 @@ struct LiveTool {
     summary: String,
     running: bool,
     started: Option<Instant>,
+    phase: Option<(String, Instant)>,
 }
 
 struct ExpandableBlock {
@@ -3970,6 +3971,7 @@ impl TuiState {
                         summary,
                         running: false,
                         started: None,
+                        phase: None,
                     });
                 }
             }
@@ -4001,6 +4003,7 @@ impl TuiState {
                     entry.call_id = call_id.clone();
                     entry.running = true;
                     entry.started = Some(Instant::now());
+                    entry.phase = None;
                     entry.call_tag = final_tag;
                     entry.name = name.clone();
                     if !summary.is_empty() {
@@ -4014,6 +4017,7 @@ impl TuiState {
                         summary,
                         running: true,
                         started: Some(Instant::now()),
+                        phase: None,
                     });
                 }
                 self.retry_status = None;
@@ -4116,7 +4120,18 @@ impl TuiState {
                 stream,
                 text,
             } => {
-                self.apply_backend_output_delta(call_id, name, stream, text);
+                if stream == "progress" {
+                    if let Some(tool) = self
+                        .live_tools
+                        .iter_mut()
+                        .find(|tool| tool.running && tool.call_id == call_id && tool.name == name)
+                        && let Some((label, _)) = text.split_once(" · ")
+                    {
+                        tool.phase = Some((label.to_owned(), Instant::now()));
+                    }
+                } else {
+                    self.apply_backend_output_delta(call_id, name, stream, text);
+                }
             }
             AgentEvent::LocalAuthPrompt { tool, message } => {
                 self.push_debug_event(format!("local auth prompt · {tool}"));
@@ -4903,6 +4918,14 @@ fn live_indicator_detail(state: &TuiState, width: u16) -> Vec<Line<'static>> {
         .iter()
         .filter(|tool| tool.running)
         .collect();
+    if let Some((phase, started)) = running_tools.iter().find_map(|tool| tool.phase.as_ref()) {
+        return vec![live_detail_line(
+            format!("{phase} · {}", format_elapsed(started.elapsed())),
+            Color::Reset,
+            max_cells,
+            state.context_mode,
+        )];
+    }
     if let Some(tool) = running_tools.iter().find(|tool| !tool.summary.is_empty()) {
         let mut detail = tool.summary.clone();
         if tool.name == "bash"
@@ -17841,6 +17864,47 @@ mod tests {
     }
 
     #[test]
+    fn runtime_progress_updates_only_the_matching_active_tool() {
+        let mut state = answer_test_state();
+        let delta = |phase: &str| AgentEvent::ToolOutputDelta {
+            call_id: "experiment".into(),
+            name: "demo_run".into(),
+            stream: "progress".into(),
+            text: format!("{phase} · 0.1s\n"),
+        };
+        state.apply_event(delta("Benchmark"));
+        assert!(state.live_tools.is_empty());
+        state.apply_event(AgentEvent::ToolCallStart {
+            call_id: "experiment".into(),
+            name: "demo_run".into(),
+            summary: "Measure".into(),
+        });
+        state.apply_event(delta("Checks"));
+        assert_eq!(
+            state.live_tools[0]
+                .phase
+                .as_ref()
+                .map(|phase| phase.0.as_str()),
+            Some("Checks")
+        );
+        let detail = live_indicator_detail(&state, 100);
+        assert!(detail.iter().any(|line| {
+            line.spans
+                .iter()
+                .any(|span| span.content.contains("Checks · "))
+        }));
+        state.apply_event(AgentEvent::ToolCallResult {
+            call_id: "experiment".into(),
+            name: "demo_run".into(),
+            ok: true,
+            preview: "done".into(),
+            content: "done".into(),
+        });
+        state.apply_event(delta("Saving"));
+        assert!(state.live_tools.is_empty());
+    }
+
+    #[test]
     fn answer_cosmetic_activity_uses_live_tool_priority_and_elapsed() {
         let mut state = answer_test_state();
         state.apply_event(AgentEvent::TextDelta("Live answer".into()));
@@ -21548,6 +21612,7 @@ mod tests {
             summary: "bash: cargo test --release".to_string(),
             running: true,
             started: Some(Instant::now() - Duration::from_secs(5)),
+            phase: None,
         });
 
         let text = transcript_live_indicator_text(&state, 80).expect("live indicator");
@@ -22790,6 +22855,7 @@ mod tests {
             summary: "bash: pwd".to_string(),
             running: true,
             started: Some(Instant::now()),
+            phase: None,
         });
 
         state.apply_event(AgentEvent::Slash("ok".to_string()));
@@ -23667,6 +23733,7 @@ mod tests {
             summary: "bash: curl".to_string(),
             running: true,
             started: None,
+            phase: None,
         });
         assert_eq!(derived_busy_status(&state), "running bash");
     }

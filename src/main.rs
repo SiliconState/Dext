@@ -3932,10 +3932,92 @@ where
                 capture.push(&buf[..n]);
                 live.push(&buf[..n]);
             }
-            Err(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                capture.mark_stopped_early();
+                break;
+            }
         }
     }
     live.finish();
+    capture
+}
+
+async fn collect_external_stderr<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+    live: Option<LiveToolOutput>,
+    interrupt: Arc<AtomicBool>,
+    stop_progress: Option<Arc<AtomicBool>>,
+) -> LimitedByteCapture {
+    use tokio::io::AsyncReadExt as _;
+    let Some(live) = live else {
+        return collect_async_limited(reader, cap).await;
+    };
+    let mut capture = LimitedByteCapture::new(cap);
+    let mut buffer = [0u8; 8192];
+    let mut line = [0u8; 64];
+    let mut used = 0;
+    let mut overlong = false;
+    let mut last = None;
+    let started = std::time::Instant::now();
+    loop {
+        let count = match reader.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                capture.mark_stopped_early();
+                break;
+            }
+        };
+        for part in buffer[..count].split_inclusive(|byte| *byte == b'\n') {
+            if overlong {
+                capture.push(part);
+            } else if used + part.len() > line.len() {
+                capture.push(&line[..used]);
+                capture.push(part);
+                overlong = true;
+            } else {
+                line[used..used + part.len()].copy_from_slice(part);
+                used += part.len();
+            }
+            if !part.ends_with(b"\n") {
+                continue;
+            }
+            if !overlong {
+                let raw = &line[..used - 1];
+                let phase = match raw.strip_suffix(b"\r").unwrap_or(raw) {
+                    b"DEXT_PROGRESS benchmark" => Some((0, "Benchmark")),
+                    b"DEXT_PROGRESS checks" => Some((1, "Checks")),
+                    b"DEXT_PROGRESS git" => Some((2, "Git")),
+                    b"DEXT_PROGRESS saving" => Some((3, "Saving")),
+                    _ => None,
+                };
+                if let Some((ordinal, label)) = phase {
+                    if last.is_none_or(|last| ordinal > last)
+                        && !interrupt.load(Ordering::SeqCst)
+                        && !stop_progress
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                    {
+                        last = Some(ordinal);
+                        live.emit(
+                            "progress",
+                            format!("{label} · {:.1}s\n", started.elapsed().as_secs_f64()),
+                        );
+                    }
+                } else {
+                    capture.push(&line[..used]);
+                }
+            }
+            used = 0;
+            overlong = false;
+        }
+    }
+    if !overlong {
+        capture.push(&line[..used]);
+    }
     capture
 }
 
@@ -9545,6 +9627,20 @@ async fn execute_external_async_status(
     interrupt: Arc<AtomicBool>,
     policy: ExternalExecutionPolicy,
 ) -> std::result::Result<(String, String, i32), String> {
+    execute_external_with_progress(bin, args, stdin_data, cwd, interrupt, policy, None, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_external_with_progress(
+    bin: &str,
+    args: &[String],
+    stdin_data: Option<&str>,
+    cwd: &Path,
+    interrupt: Arc<AtomicBool>,
+    policy: ExternalExecutionPolicy,
+    live_output: Option<LiveToolOutput>,
+    require_complete_stdout: bool,
+) -> std::result::Result<(String, String, i32), String> {
     use tokio::io::AsyncWriteExt;
 
     let executable = if bin.eq_ignore_ascii_case("bash") {
@@ -9578,6 +9674,9 @@ async fn execute_external_async_status(
         cmd.stdin(std::process::Stdio::null());
     }
 
+    if interrupt.load(Ordering::SeqCst) {
+        return Err(format!("{bin} was not executed: interrupted by user"));
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn {bin}: {e} (is it on PATH?)"))?;
@@ -9593,7 +9692,16 @@ async fn execute_external_async_status(
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
     let out_task = tokio::spawn(collect_async_limited(stdout, policy.stdout_cap));
-    let err_task = tokio::spawn(collect_async_limited(stderr, policy.stderr_cap));
+    let stop_progress = live_output
+        .as_ref()
+        .map(|_| Arc::new(AtomicBool::new(false)));
+    let err_task = tokio::spawn(collect_external_stderr(
+        stderr,
+        policy.stderr_cap,
+        live_output,
+        interrupt.clone(),
+        stop_progress.clone(),
+    ));
 
     let deadline = tokio::time::Instant::now() + policy.timeout;
     if let Some(data) = stdin_data
@@ -9619,6 +9727,9 @@ async fn execute_external_async_status(
         match outcome {
             ProcInputOutcome::Written(Ok(())) => {}
             ProcInputOutcome::Written(Err(error)) => {
+                if let Some(flag) = &stop_progress {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 process_tree.terminate_tokio_child(&mut child).await;
                 let _ = await_process_captures(
                     out_task,
@@ -9630,6 +9741,9 @@ async fn execute_external_async_status(
                 return Err(format!("failed to write {bin} stdin: {error}"));
             }
             ProcInputOutcome::Timeout => {
+                if let Some(flag) = &stop_progress {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 process_tree.terminate_tokio_child(&mut child).await;
                 let _ = await_process_captures(
                     out_task,
@@ -9644,6 +9758,9 @@ async fn execute_external_async_status(
                 ));
             }
             ProcInputOutcome::Interrupt => {
+                if let Some(flag) = &stop_progress {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 process_tree.terminate_tokio_child(&mut child).await;
                 let _ = await_process_captures(
                     out_task,
@@ -9678,6 +9795,9 @@ async fn execute_external_async_status(
                 break s;
             }
             ProcWaitOutcome::Exited(Err(e)) => {
+                if let Some(flag) = &stop_progress {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 process_tree.terminate_tokio_child(&mut child).await;
                 let _ = await_process_captures(
                     out_task,
@@ -9689,6 +9809,9 @@ async fn execute_external_async_status(
                 return Err(format!("wait failed: {e}"));
             }
             ProcWaitOutcome::Interrupt => {
+                if let Some(flag) = &stop_progress {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 process_tree.terminate_tokio_child(&mut child).await;
                 let (out, err) = await_process_captures(
                     out_task,
@@ -9704,6 +9827,9 @@ async fn execute_external_async_status(
                 ));
             }
             ProcWaitOutcome::Timeout => {
+                if let Some(flag) = &stop_progress {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 process_tree.terminate_tokio_child(&mut child).await;
                 let (out, err) = await_process_captures(
                     out_task,
@@ -9724,11 +9850,20 @@ async fn execute_external_async_status(
 
     let (out, err) =
         await_process_captures(out_task, err_task, policy.stdout_cap, policy.stderr_cap).await;
-    Ok((
-        out.render("stdout"),
-        err.render("stderr"),
-        status.code().unwrap_or(-1),
-    ))
+    let stdout = if require_complete_stdout && status.success() {
+        if out.stopped_early {
+            return Err(format!(
+                "{bin} stdout capture incomplete after process cleanup"
+            ));
+        }
+        if out.truncated {
+            return Err(format!("{bin} stdout exceeds its capture limit"));
+        }
+        String::from_utf8(out.head).map_err(|_| format!("{bin} stdout is not UTF-8"))?
+    } else {
+        out.render("stdout")
+    };
+    Ok((stdout, err.render("stderr"), status.code().unwrap_or(-1)))
 }
 
 async fn execute_external_async(
@@ -10045,9 +10180,9 @@ fn live_output_for_tool(
     sink: &dyn EventSink,
     call_id: &str,
     name: &str,
-    _input: &Value,
+    is_runtime: bool,
 ) -> Option<LiveToolOutput> {
-    if name != "bash" {
+    if name != "bash" && !is_runtime {
         return None;
     }
     let tx = sink.live_output_sender();
@@ -15801,6 +15936,9 @@ impl Agent {
                 history_messages: self.history.len(),
                 compacted: false,
                 ui_methods: self.sink.ui_methods(),
+                continuation_slots: Some(
+                    runtime.continuation_slots(self.pending_pack_runtime_prompts.len()),
+                ),
             },
             self.interrupt.clone(),
             self.sandbox_profile,
@@ -16038,6 +16176,9 @@ impl Agent {
                     history_messages: self.history.len(),
                     compacted: context.compacted,
                     ui_methods: self.sink.ui_methods(),
+                    continuation_slots: Some(
+                        runtime.continuation_slots(self.pending_pack_runtime_prompts.len()),
+                    ),
                 },
                 self.interrupt.clone(),
                 self.sandbox_profile,
@@ -16081,6 +16222,7 @@ impl Agent {
         input: &Value,
         turn_id: &str,
         iteration: u32,
+        live_output: Option<LiveToolOutput>,
     ) -> std::result::Result<String, String> {
         let runtime = self
             .active_pack_runtime
@@ -16089,7 +16231,11 @@ impl Agent {
         let sandbox_profile = self.sandbox_profile;
         let invocation = pack_runtime::invoke(
             &runtime,
-            pack_runtime::RuntimeEvent::Tool { name, input },
+            pack_runtime::RuntimeEvent::Tool {
+                name,
+                input,
+                live_output,
+            },
             &self.sandbox_root,
             &self.session_id,
             pack_runtime::RuntimeContext {
@@ -16098,12 +16244,20 @@ impl Agent {
                 history_messages: self.history.len(),
                 compacted: false,
                 ui_methods: self.sink.ui_methods(),
+                continuation_slots: Some(
+                    runtime.continuation_slots(self.pending_pack_runtime_prompts.len()),
+                ),
             },
             self.interrupt.clone(),
             sandbox_profile,
         )
         .await
         .map_err(|error| format!("{error:#}"))?;
+        if self.interrupt.load(Ordering::SeqCst) {
+            return Err(
+                "pack runtime interrupted; inspect project state before retrying".to_owned(),
+            );
+        }
         let (content, ui_request, explicit_continuation) = self
             .apply_pack_runtime_invocation(invocation, false)
             .map_err(|error| format!("{error:#}"))?;
@@ -16143,6 +16297,9 @@ impl Agent {
                 history_messages: self.history.len(),
                 compacted,
                 ui_methods: self.sink.ui_methods(),
+                continuation_slots: Some(
+                    runtime.continuation_slots(self.pending_pack_runtime_prompts.len()),
+                ),
             },
             self.interrupt.clone(),
             self.sandbox_profile,

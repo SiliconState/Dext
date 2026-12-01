@@ -213,6 +213,8 @@ Dext sends one JSON object on stdin for each `activate`, `tool`, `idle`, or host
 }
 ```
 
+Dext includes `context.continuation_slots` when known: the smaller of the remaining session budget and available queue entries. A value of zero lets a runtime finish a durable operation without requesting another turn. This is an advisory count, not an override of host count and byte limits.
+
 The helper writes exactly one JSON response object to stdout:
 
 ```json
@@ -228,6 +230,14 @@ The helper writes exactly one JSON response object to stdout:
   ]
 }
 ```
+
+### Live tool phases
+
+A manifest can opt into `"progress_protocol": 1`. For a tool call with a live-output frontend, Dext adds `"progress_protocol": 1` to the request. The helper can then write `DEXT_PROGRESS benchmark`, `DEXT_PROGRESS checks`, `DEXT_PROGRESS git`, or `DEXT_PROGRESS saving` as exact LF- or CRLF-terminated stderr lines. Recognized markers are stripped from captured diagnostics. Unrecognized or overlong lines remain diagnostics only; duplicate and out-of-order phases are not emitted. Phases may be skipped. At most four updates are forwarded, with host-generated labels and elapsed time since capture started, as `tool_output_delta` with `stream: "progress"`. The terminal shows the current phase and its elapsed time in the existing live tool indicator. Raw stderr is not streamed by this channel.
+
+Progress is display-only: it does not change approval or sandboxing, enter the model context, or publish a result or continuation. Stdout still carries exactly one final JSON response. Dext refuses an already-interrupted invocation before spawning the helper, suppresses further progress on interruption or timeout, and does not apply an interrupted tool response. Incomplete stdout capture cannot become a final response. Helpers that put descendants in a separate process group must forward termination to that group; progress does not add a subprocess supervisor.
+
+### UI requests
 
 The optional UI round trip uses the same protocol without turning Dext into a widget toolkit. It is available only through `dext --input ndjson --output stream-json`; other front ends report `unsupported` to the runtime. A runtime that can request UI must declare `"ui_protocol": 1` in `runtime.json`; returning `ui_request` without that opt-in fails closed. After `ready`, a host advertises the opaque method names it implements:
 

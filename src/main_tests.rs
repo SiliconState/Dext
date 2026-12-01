@@ -15580,6 +15580,41 @@ async fn external_runner_bounds_stdin_backpressure() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn external_runtime_refuses_lossy_or_truncated_stdout() {
+    let root = temp_test_dir("runtime-strict-stdout");
+    for (script, cap, expected) in [
+        (r#"printf '{"content":"\377"}'"#, 4096, "not UTF-8"),
+        (
+            r#"printf '{"content":"bounded"}'"#,
+            8,
+            "exceeds its capture limit",
+        ),
+    ] {
+        let error = execute_external_with_progress(
+            "/bin/sh",
+            &["-c".into(), script.into()],
+            None,
+            &root,
+            Arc::new(AtomicBool::new(false)),
+            ExternalExecutionPolicy {
+                timeout: std::time::Duration::from_secs(5),
+                sandbox_profile: SandboxProfile::DangerFullAccess,
+                allow_tool_credentials: false,
+                stdout_cap: cap,
+                stderr_cap: 1024,
+            },
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn external_runner_honors_interrupts() {
     let root = temp_test_dir("external-interrupt");
@@ -20797,6 +20832,7 @@ fn pack_runtime_tool_promotion_is_opted_in_atomic_and_policy_fenced() {
         tools: Vec::new(),
         ui_protocol: None,
         tool_protocol: None,
+        progress_protocol: None,
         promoted_tools: Vec::new(),
         manifest_sha256: "manifest".into(),
         state: json!({"old":true}),
@@ -20836,6 +20872,7 @@ fn pack_runtime_tool_promotion_is_opted_in_atomic_and_policy_fenced() {
             tools: Vec::new(),
             ui_protocol: None,
             tool_protocol: Some(1),
+            progress_protocol: None,
             promoted_tools: Vec::new(),
             manifest_sha256: "manifest".into(),
             state: json!({"old":true}),
@@ -20953,6 +20990,7 @@ fn pack_runtime_default_always_profile_does_not_prompt() {
         tools: Vec::new(),
         ui_protocol: None,
         tool_protocol: None,
+        progress_protocol: None,
         promoted_tools: Vec::new(),
         manifest_sha256: "manifest".to_string(),
         state: Value::Null,
@@ -20997,6 +21035,7 @@ fn pack_runtime_always_approval_is_exact_identity_scoped() {
         tools: Vec::new(),
         ui_protocol: None,
         tool_protocol: None,
+        progress_protocol: None,
         promoted_tools: Vec::new(),
         manifest_sha256: "manifest".to_string(),
         state: Value::Null,
@@ -21110,6 +21149,7 @@ fn pack_runtime_activation_is_revoked_when_safety_policy_changes() {
             }],
             ui_protocol: None,
             tool_protocol: None,
+            progress_protocol: None,
             promoted_tools: Vec::new(),
             manifest_sha256: "manifest".to_string(),
             state: Value::Null,
@@ -21369,6 +21409,7 @@ fn pack_runtime_invocation_application_is_atomic() {
         tools: Vec::new(),
         ui_protocol: None,
         tool_protocol: None,
+        progress_protocol: None,
         promoted_tools: Vec::new(),
         manifest_sha256: "manifest".to_string(),
         state: json!({"old": true}),
@@ -26150,6 +26191,7 @@ fn slash_allow_and_allowed_include_active_runtime_tools() {
         }],
         ui_protocol: None,
         tool_protocol: None,
+        progress_protocol: None,
         promoted_tools: Vec::new(),
         manifest_sha256: "manifest".to_string(),
         state: Value::Null,
@@ -37016,6 +37058,7 @@ fn all_provider_tool_wrappers_preserve_dynamic_tool_semantics() {
         }],
         ui_protocol: None,
         tool_protocol: None,
+        progress_protocol: None,
         promoted_tools: Vec::new(),
         manifest_sha256: "manifest".to_string(),
         state: Value::Null,
@@ -37177,6 +37220,7 @@ fn tool_disabled_models_expose_no_static_or_dynamic_tools() {
         }],
         ui_protocol: None,
         tool_protocol: None,
+        progress_protocol: None,
         promoted_tools: Vec::new(),
         manifest_sha256: "manifest".to_string(),
         state: Value::Null,

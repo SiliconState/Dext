@@ -1062,8 +1062,13 @@ impl Agent {
                 if let Some(auth) = local_sudo_auth.as_mut() {
                     auth.prompt_requests = Some(sudo_requests);
                 }
-                let live_output =
-                    live_output_for_tool(self.sink.as_ref(), &plans[idx].event_call_id, &n, &inp);
+                let is_runtime = matches!(plans[idx].plan, Plan::Runtime);
+                let live_output = live_output_for_tool(
+                    self.sink.as_ref(),
+                    &plans[idx].event_call_id,
+                    &n,
+                    is_runtime,
+                );
                 let git_credential_for_call =
                     stored_git_credential_for_bash_call(&n, &inp, self.git_credential.as_ref());
                 if git_credential_for_call.is_some() {
@@ -1072,8 +1077,8 @@ impl Agent {
                 let prepared_mutation = plans[idx].prepared_mutation.take();
                 let mut call_env = self.pack_hook_env.clone();
                 call_env.push(("DEXT_TOOL_CALL_ID".into(), plans[idx].tool_use_id.clone()));
-                let r = if matches!(plans[idx].plan, Plan::Runtime) {
-                    self.execute_pack_runtime_tool(&n, &inp, &turn_id, iterations)
+                let r = if is_runtime {
+                    self.execute_pack_runtime_tool(&n, &inp, &turn_id, iterations, live_output)
                         .await
                 } else {
                     execute_with_sudo_prompts(
