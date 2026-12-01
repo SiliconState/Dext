@@ -114,7 +114,7 @@ fn write_user_pack(home: &Path, shelf: &str, name: &str, workflow: &str) -> Resu
     Ok(path)
 }
 
-struct RemoveDirOnDrop(PathBuf);
+pub(super) struct RemoveDirOnDrop(pub(super) PathBuf);
 
 impl Drop for RemoveDirOnDrop {
     fn drop(&mut self) {

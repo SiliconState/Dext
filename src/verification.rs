@@ -470,7 +470,7 @@ pub(crate) fn workspace_fingerprint_for_tool(
     Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn hash_file(hash: &mut Sha256, path: &Path, expected_len: u64) -> Option<()> {
+fn open_verification_input(path: &Path) -> Option<(File, std::fs::Metadata)> {
     let mut options = File::options();
     options.read(true);
     #[cfg(unix)]
@@ -480,7 +480,12 @@ fn hash_file(hash: &mut Sha256, path: &Path, expected_len: u64) -> Option<()> {
     }
     let file = options.open(path).ok()?;
     let opened = file.metadata().ok()?;
-    if !opened.is_file() || opened.len() != expected_len {
+    opened.is_file().then_some((file, opened))
+}
+
+fn hash_file(hash: &mut Sha256, path: &Path, expected_len: u64) -> Option<()> {
+    let (file, opened) = open_verification_input(path)?;
+    if opened.len() != expected_len {
         return None;
     }
     // Bound the actual read, not just the size reported before opening.
@@ -620,18 +625,29 @@ pub(crate) fn is_git_toplevel(root: &Path) -> bool {
 pub(crate) fn dext_package_status(root: &Path) -> Option<bool> {
     let root = std::fs::canonicalize(root).ok()?;
     let manifest_path = root.join("Cargo.toml");
-    let metadata = std::fs::metadata(&manifest_path).ok()?;
-    if !metadata.is_file() || metadata.len() > DEXT_MANIFEST_MAX_BYTES {
+    if !std::fs::metadata(&manifest_path).ok()?.is_file() {
         return None;
     }
-    let text = std::fs::read_to_string(manifest_path).ok()?;
-    text.parse::<toml_edit::Document<String>>()
-        .ok()
-        .and_then(|manifest| {
-            manifest["package"]["name"]
-                .as_str()
-                .map(|name| name == "dext")
-        })
+    let (file, opened) = open_verification_input(&manifest_path)?;
+    let text = read_cargo_manifest(file, opened.len())?;
+    let manifest = text.parse::<toml_edit::Document<String>>().ok()?;
+    // A virtual workspace has no root package. An install targeting it can
+    // still select a workspace member, so the target's identity is unknown.
+    let name = manifest
+        .get("package")?
+        .as_table_like()?
+        .get("name")?
+        .as_str()?;
+    Some(name == "dext")
+}
+
+fn read_cargo_manifest(file: impl Read, expected_len: u64) -> Option<String> {
+    if expected_len > DEXT_MANIFEST_MAX_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    let read = file.take(expected_len + 1).read_to_string(&mut text).ok()?;
+    (read as u64 == expected_len).then_some(text)
 }
 
 pub(crate) fn is_dext_package(root: &Path) -> bool {
@@ -1125,6 +1141,89 @@ mod tests {
             workspace_fingerprint(&second)
         );
         std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn virtual_cargo_workspace_gets_verification_fingerprint_without_a_root_package() {
+        let _guard = crate::test_env_lock();
+        use crate::main_tests::git_ok;
+        let root = crate::main_tests::temp_test_dir("virtual-cargo-workspace");
+        let _cleanup = crate::main_tests::RemoveDirOnDrop(root.clone());
+        git_ok(&root, &["init", "-q"]);
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"cli\"]\nresolver = \"2\"\n[workspace.package]\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("cli/src")).unwrap();
+        std::fs::write(
+            root.join("cli/Cargo.toml"),
+            "[package]\nname = \"dext\"\nversion.workspace = true\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("cli/src/main.rs"), "fn main() {}\n").unwrap();
+        git_ok(&root, &["add", "Cargo.toml", "cli"]);
+        git_ok(
+            &root,
+            &[
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=.",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+
+        assert_eq!(dext_package_status(&root), None);
+        assert!(!is_dext_checkout(&root));
+        assert!(is_dext_package(&root.join("cli")));
+        assert!(workspace_fingerprint(&root).is_some());
+        // A virtual root does not identify the package selected for an install.
+        assert!(crate::tool_round::command_installs_dext(
+            "cargo install --path . dext",
+            &root
+        ));
+    }
+
+    #[test]
+    fn cargo_manifest_read_rejects_growth_truncation_and_invalid_utf8() {
+        let mut input = b"abcdef".as_slice();
+        assert_eq!(read_cargo_manifest(&mut input, 3), None);
+        assert_eq!(input, b"ef", "read at most one extra byte");
+        assert_eq!(read_cargo_manifest(b"ab".as_slice(), 3), None);
+        assert_eq!(read_cargo_manifest([0xff].as_slice(), 1), None);
+        assert_eq!(
+            read_cargo_manifest(b"abc".as_slice(), 3).as_deref(),
+            Some("abc")
+        );
+    }
+
+    #[test]
+    fn incomplete_or_invalid_package_identity_is_unknown() {
+        let root = crate::main_tests::temp_test_dir("unknown-cargo-package");
+        let _cleanup = crate::main_tests::RemoveDirOnDrop(root.clone());
+        assert_eq!(dext_package_status(&root), None);
+        for manifest in [
+            "",
+            "[package]\nversion = '0.1.0'\n",
+            "package = 'dext'\n",
+            "[package]\nname = 1\n",
+            "[package.name]\nworkspace = true\n",
+            "[package\nname = 'dext'\n",
+        ] {
+            std::fs::write(root.join("Cargo.toml"), manifest).unwrap();
+            assert_eq!(dext_package_status(&root), None, "{manifest:?}");
+        }
+        let mut oversized = b"[package]\nname = 'dext'\n#".to_vec();
+        oversized.resize(DEXT_MANIFEST_MAX_BYTES as usize + 1, b'x');
+        std::fs::write(root.join("Cargo.toml"), oversized).unwrap();
+        assert_eq!(dext_package_status(&root), None);
     }
 
     #[test]

@@ -948,6 +948,7 @@ fn lock_cleanup_registry() -> &'static Mutex<Vec<(PathBuf, String)>> {
 const TUI_ACTIVE: u8 = 1;
 const TUI_KEYBOARD_ENHANCED: u8 = 2;
 const TUI_ALTERNATE_SCREEN: u8 = 4;
+const TUI_SYNCHRONIZED_UPDATE: u8 = 8;
 static TUI_MODES: AtomicU8 = AtomicU8::new(0);
 
 pub(crate) fn mark_tui_active() {
@@ -963,16 +964,34 @@ pub(crate) fn mark_tui_alternate_screen() {
 }
 
 pub(crate) fn leave_tui_alternate_screen() {
-    if TUI_MODES.fetch_and(!TUI_ALTERNATE_SCREEN, Ordering::SeqCst) & TUI_ALTERNATE_SCREEN != 0 {
-        let _ = crossterm::execute!(
-            std::io::stdout(),
-            crossterm::terminal::LeaveAlternateScreen,
-            crossterm::cursor::Show
-        );
+    let modes = TUI_MODES.load(Ordering::SeqCst);
+    if modes & TUI_ALTERNATE_SCREEN == 0 {
+        return;
+    }
+    let mut out = std::io::stdout();
+    if modes & TUI_SYNCHRONIZED_UPDATE != 0
+        && crossterm::execute!(out, crossterm::terminal::EndSynchronizedUpdate).is_ok()
+    {
+        mark_tui_synchronized_update(false);
+    }
+    if crossterm::execute!(out, crossterm::terminal::LeaveAlternateScreen).is_ok() {
+        TUI_MODES.fetch_and(!TUI_ALTERNATE_SCREEN, Ordering::SeqCst);
+    }
+    let _ = crossterm::execute!(out, crossterm::cursor::Show);
+}
+
+pub(crate) fn mark_tui_synchronized_update(active: bool) {
+    if active {
+        TUI_MODES.fetch_or(TUI_SYNCHRONIZED_UPDATE, Ordering::SeqCst);
+    } else {
+        TUI_MODES.fetch_and(!TUI_SYNCHRONIZED_UPDATE, Ordering::SeqCst);
     }
 }
 
 fn restore_tui_output(mut out: impl Write, modes: u8) {
+    if modes & TUI_SYNCHRONIZED_UPDATE != 0 {
+        let _ = crossterm::execute!(out, crossterm::terminal::EndSynchronizedUpdate);
+    }
     if modes & TUI_ALTERNATE_SCREEN != 0 {
         let _ = crossterm::execute!(out, crossterm::terminal::LeaveAlternateScreen);
     }
@@ -983,6 +1002,7 @@ fn restore_tui_output(mut out: impl Write, modes: u8) {
     let _ = crossterm::execute!(
         out,
         crossterm::event::DisableBracketedPaste,
+        crossterm::style::SetAttribute(crossterm::style::Attribute::Reset),
         crossterm::cursor::SetCursorStyle::DefaultUserShape,
         crossterm::cursor::Show,
         crossterm::cursor::MoveToColumn(0)
@@ -991,10 +1011,9 @@ fn restore_tui_output(mut out: impl Write, modes: u8) {
     let _ = out.flush();
 }
 
-pub(crate) fn restore_terminal_if_tui() {
+pub(crate) fn restore_tui_modes() {
     let modes = TUI_MODES.swap(0, Ordering::SeqCst);
     if modes & TUI_ACTIVE != 0 {
-        let _ = crossterm::terminal::disable_raw_mode();
         restore_tui_output(std::io::stdout(), modes);
     }
 }

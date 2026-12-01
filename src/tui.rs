@@ -6,8 +6,9 @@ use crossterm::event::{
 };
 use crossterm::terminal::{
     BeginSynchronizedUpdate, Clear as CrosstermClear, ClearType as CrosstermClearType,
-    EndSynchronizedUpdate, EnterAlternateScreen, enable_raw_mode,
+    EndSynchronizedUpdate, EnterAlternateScreen,
 };
+use futures_util::FutureExt as _;
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -9305,6 +9306,7 @@ struct ReplayBackend<B> {
     inner: B,
     resetting: bool,
     replay_size: Option<ratatui::layout::Size>,
+    tearing_down: bool,
 }
 
 impl<B> ReplayBackend<B> {
@@ -9313,6 +9315,7 @@ impl<B> ReplayBackend<B> {
             inner,
             resetting: false,
             replay_size: None,
+            tearing_down: false,
         }
     }
 }
@@ -9339,7 +9342,11 @@ impl<B: Backend> Backend for ReplayBackend<B> {
         self.inner.hide_cursor()
     }
     fn show_cursor(&mut self) -> Result<(), B::Error> {
-        self.inner.show_cursor()
+        if self.tearing_down {
+            Ok(())
+        } else {
+            self.inner.show_cursor()
+        }
     }
 
     fn get_cursor_position(&mut self) -> Result<ratatui::layout::Position, B::Error> {
@@ -9466,10 +9473,24 @@ fn purge_and_rebuild_transcript<W: Write>(
     state: &mut TuiState,
     width: u16,
 ) -> io::Result<()> {
+    synchronized_update(terminal, |terminal| {
+        purge_and_rebuild_transcript_inner(terminal, state, width)
+    })
+}
+
+fn synchronized_update<W: Write>(
+    terminal: &mut Terminal<ReplayBackend<CrosstermBackend<W>>>,
+    update: impl FnOnce(&mut Terminal<ReplayBackend<CrosstermBackend<W>>>) -> io::Result<()>,
+) -> io::Result<()> {
+    // Arm cleanup before writing: even a failed flush can have delivered Begin.
+    crate::session::mark_tui_synchronized_update(true);
     crossterm::execute!(terminal.backend_mut().inner, BeginSynchronizedUpdate)?;
-    let rebuild = purge_and_rebuild_transcript_inner(terminal, state, width);
+    let result = update(terminal);
     let end = crossterm::execute!(terminal.backend_mut().inner, EndSynchronizedUpdate);
-    rebuild.and(end)
+    if end.is_ok() {
+        crate::session::mark_tui_synchronized_update(false);
+    }
+    result.and(end)
 }
 
 fn rebuild_transcript<B: Backend>(
@@ -12922,14 +12943,68 @@ fn terminal_supports_keyboard_enhancement() -> bool {
     false
 }
 
+struct OwnedTerminal<B: Backend> {
+    terminal: Terminal<ReplayBackend<B>>,
+    clear_inline_viewport: bool,
+}
+
+impl<B: Backend> OwnedTerminal<B> {
+    fn inline(terminal: Terminal<ReplayBackend<B>>) -> Self {
+        Self {
+            terminal,
+            clear_inline_viewport: true,
+        }
+    }
+
+    fn alternate(terminal: Terminal<ReplayBackend<B>>) -> Self {
+        Self {
+            terminal,
+            clear_inline_viewport: false,
+        }
+    }
+}
+
+impl<B: Backend> std::ops::Deref for OwnedTerminal<B> {
+    type Target = Terminal<ReplayBackend<B>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.terminal
+    }
+}
+
+impl<B: Backend> std::ops::DerefMut for OwnedTerminal<B> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.terminal
+    }
+}
+
+impl<B: Backend> Drop for OwnedTerminal<B> {
+    fn drop(&mut self) {
+        // Ratatui otherwise prints to stderr if showing the cursor fails in
+        // Drop. Keep terminal restoration with our guards.
+        self.terminal.backend_mut().tearing_down = true;
+        if self.clear_inline_viewport {
+            let origin = self.terminal.get_frame().area().as_position();
+            let backend = self.terminal.backend_mut();
+            // Unlike Terminal::clear, this doesn't save or query the cursor.
+            // Leave it at the top of the former composer for the exit notice.
+            if backend.size().is_ok_and(|size| origin.y < size.height)
+                && backend.set_cursor_position(origin).is_ok()
+            {
+                let _ = backend.clear_region(ratatui::backend::ClearType::AfterCursor);
+            }
+        }
+    }
+}
+
 struct AlternateScreenGuard;
 
 impl AlternateScreenGuard {
     fn new() -> io::Result<Self> {
         let mut out = io::stdout();
-        crossterm::queue!(out, EnterAlternateScreen)?;
         crate::session::mark_tui_alternate_screen();
         let guard = Self;
+        crossterm::queue!(out, EnterAlternateScreen)?;
         if let Err(err) =
             crossterm::execute!(out, crossterm::cursor::Hide).and_then(|_| out.flush())
         {
@@ -12946,7 +13021,49 @@ impl Drop for AlternateScreenGuard {
     }
 }
 
-struct TerminalGuard;
+#[cfg(windows)]
+struct WindowsInputMode {
+    console: std::fs::File,
+    original: u32,
+}
+
+#[cfg(windows)]
+impl WindowsInputMode {
+    fn capture() -> io::Result<Self> {
+        use std::os::windows::{fs::OpenOptionsExt as _, io::AsRawHandle as _};
+        use windows_sys::Win32::{
+            Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE},
+            System::Console::GetConsoleMode,
+        };
+
+        // Match Crossterm's CONIN$ even when standard input was redirected.
+        let console = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(r"\\.\CONIN$")?;
+        let mut original = 0;
+        if unsafe { GetConsoleMode(console.as_raw_handle(), &mut original) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { console, original })
+    }
+
+    fn set(&self, mode: u32) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::System::Console::SetConsoleMode;
+
+        if unsafe { SetConsoleMode(self.console.as_raw_handle(), mode) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+struct TerminalGuard {
+    #[cfg(windows)]
+    windows_input: WindowsInputMode,
+}
 
 impl TerminalGuard {
     fn new() -> io::Result<Self> {
@@ -12954,9 +13071,23 @@ impl TerminalGuard {
     }
 
     fn with_output(out: &mut impl Write) -> io::Result<Self> {
-        enable_raw_mode()?;
+        #[cfg(windows)]
+        let windows_input = {
+            use windows_sys::Win32::System::Console::{
+                ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
+            };
+            let mode = WindowsInputMode::capture()?;
+            let cooked = ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT;
+            mode.set(mode.original & !cooked)?;
+            mode
+        };
+        #[cfg(not(windows))]
+        crossterm::terminal::enable_raw_mode()?;
         crate::session::mark_tui_active();
-        let guard = Self;
+        let guard = Self {
+            #[cfg(windows)]
+            windows_input,
+        };
         let keyboard_enhancement_enabled = terminal_supports_keyboard_enhancement();
         let keyboard_flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
 
@@ -12978,7 +13109,15 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        crate::session::restore_terminal_if_tui();
+        // Crossterm's Windows disable_raw_mode enables three flags rather
+        // than restoring the previous console input mode.
+        #[cfg(windows)]
+        if self.windows_input.set(self.windows_input.original).is_err() {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+        #[cfg(not(windows))]
+        let _ = crossterm::terminal::disable_raw_mode();
+        crate::session::restore_tui_modes();
     }
 }
 
@@ -12989,15 +13128,23 @@ struct BackendViewerIo<'a> {
     interrupt: &'a Arc<std::sync::atomic::AtomicBool>,
 }
 
+fn terminal_input_event(event: Option<io::Result<Event>>) -> Result<Event> {
+    use anyhow::Context as _;
+
+    event
+        .unwrap_or_else(|| Err(io::ErrorKind::UnexpectedEof.into()))
+        .context("reading terminal input")
+}
+
 async fn run_backend_viewer(
     state: &mut TuiState,
     ev_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ToTui>,
-    key_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+    key_rx: &mut tokio::sync::mpsc::UnboundedReceiver<io::Result<Event>>,
     channels: BackendViewerIo<'_>,
 ) -> Result<()> {
     let _guard = AlternateScreenGuard::new()?;
     let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::new(backend)?;
+    let mut terminal = OwnedTerminal::alternate(Terminal::new(ReplayBackend::new(backend))?);
     terminal.clear()?;
     let tick = Duration::from_millis(80);
     let mut last_tick = Instant::now();
@@ -13017,10 +13164,7 @@ async fn run_backend_viewer(
         draw_next = true;
         tokio::select! {
             key = key_rx.recv() => {
-                let Some(ev) = key else {
-                    state.quit = true;
-                    break;
-                };
+                let ev = terminal_input_event(key)?;
                 match ev {
                     Event::Key(k) => handle_key(
                         state,
@@ -13052,11 +13196,152 @@ async fn run_backend_viewer(
     }
 
     burst.flush(state);
-    let _ = terminal.clear();
     Ok(())
 }
 
-pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
+#[cfg(unix)]
+fn tui_shutdown_signal() -> io::Result<impl Future<Output = (&'static str, i32)>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => ("SIGINT", 128 + libc::SIGINT),
+            _ = terminate.recv() => ("SIGTERM", 128 + libc::SIGTERM),
+            _ = hangup.recv() => ("SIGHUP", 128 + libc::SIGHUP),
+        }
+    })
+}
+
+#[cfg(windows)]
+fn tui_shutdown_signal() -> io::Result<impl Future<Output = (&'static str, i32)>> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    let mut ctrl_break = tokio::signal::windows::ctrl_break()?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => ("Ctrl+C signal", 130),
+            _ = ctrl_break.recv() => ("Ctrl+Break", 131),
+        }
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn tui_shutdown_signal() -> io::Result<impl Future<Output = (&'static str, i32)>> {
+    Ok(std::future::pending())
+}
+
+#[derive(Debug)]
+pub(crate) struct TerminalExit(pub(crate) i32);
+
+impl std::fmt::Display for TerminalExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "terminal session ended with status {}", self.0)
+    }
+}
+
+impl std::error::Error for TerminalExit {}
+
+async fn run_terminal_owner(render: impl Future<Output = Result<()>>) -> TerminalExit {
+    enum Exit {
+        Rendered(Result<()>),
+        Panic(Option<crate::CrashSnapshot>),
+        Signal(&'static str, i32),
+    }
+
+    let (signal, mut crashes) = match tui_shutdown_signal()
+        .map_err(anyhow::Error::from)
+        .and_then(|signal| Ok((signal, crate::route_tui_crashes()?)))
+    {
+        Ok(routes) => routes,
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr(),
+                "Dext could not set up TUI shutdown handling: {error}"
+            );
+            return TerminalExit(1);
+        }
+    };
+    let outcome = std::panic::AssertUnwindSafe(async {
+        tokio::select! {
+            biased;
+            snapshot = crashes.recv() => Exit::Panic(snapshot.flatten()),
+            (name, code) = signal => Exit::Signal(name, code),
+            result = render => Exit::Rendered(result),
+        }
+    })
+    .catch_unwind()
+    .await;
+
+    crashes.close();
+    // The renderer and its terminal guards have been dropped. Never print
+    // diagnostics at the live cursor or attempt to resume a panicked agent.
+    let snapshot = match (outcome, crashes.try_recv()) {
+        (Ok(Exit::Panic(snapshot)), _) => snapshot,
+        (Err(payload), queued) => {
+            // A panic_any payload can panic again in Drop. This process is
+            // already exiting; keep it from interrupting crash reporting.
+            std::mem::forget(payload);
+            queued.ok().flatten()
+        }
+        (_, Ok(snapshot)) => snapshot,
+        (Ok(Exit::Rendered(Ok(()))), _) => return TerminalExit(0),
+        (Ok(Exit::Rendered(Err(error))), _) => {
+            let detail = single_line_display_text(&format!("{error:#}"));
+            let _ = writeln!(io::stderr(), "Dext terminal session ended: {detail}");
+            return TerminalExit(1);
+        }
+        (Ok(Exit::Signal(name, code)), _) => {
+            let _ = writeln!(io::stderr(), "Dext stopped after {name}.");
+            return TerminalExit(code);
+        }
+    };
+    let _ = writeln!(
+        io::stderr(),
+        "Dext stopped after an internal panic. Restart Dext to continue."
+    );
+    if let Some(snapshot) = snapshot
+        && let Some(id) = persist_tui_snapshot(move || snapshot.persist()).await
+    {
+        let _ = writeln!(io::stderr(), "{}", crate::crash_snapshot_notice(&id));
+    }
+    TerminalExit(101)
+}
+
+async fn persist_tui_snapshot(
+    write: impl FnOnce() -> Option<String> + Send + 'static,
+) -> Option<String> {
+    // A slow state directory must not indefinitely delay exit after restore.
+    let mut task = tokio::task::spawn_blocking(write);
+    match tokio::time::timeout(Duration::from_millis(500), &mut task).await {
+        Ok(result) => result.ok().flatten(),
+        Err(_) => {
+            // In-flight filesystem I/O cannot be cancelled; don't start a queued write.
+            task.abort();
+            None
+        }
+    }
+}
+
+struct TuiTasks {
+    agent: tokio::task::JoinHandle<()>,
+    bridge: tokio::task::JoinHandle<()>,
+    interrupt: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for TuiTasks {
+    fn drop(&mut self) {
+        self.interrupt.store(true, Ordering::SeqCst);
+        self.agent.abort();
+        self.bridge.abort();
+    }
+}
+
+pub(crate) async fn run(agent: Agent, initial_task: Option<String>) -> TerminalExit {
+    run_terminal_owner(render_session(agent, initial_task)).await
+}
+
+async fn render_session(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
     let model = agent.model.clone();
     let context_window_tokens = agent.context_window_tokens();
     let sandbox = agent.sandbox_root.display().to_string();
@@ -13082,15 +13367,15 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
     let _guard = TerminalGuard::new()?;
     let stdout = io::stdout();
     let backend = ReplayBackend::new(CrosstermBackend::new(stdout));
-    let mut terminal = Terminal::with_options(
+    let mut terminal = OwnedTerminal::inline(Terminal::with_options(
         backend,
         TerminalOptions {
             viewport: Viewport::Inline(VIEWPORT_HEIGHT),
         },
-    )?;
+    )?);
 
     let (in_tx, mut in_rx) = tokio::sync::mpsc::unbounded_channel::<FromTui>();
-    let (key_tx, mut key_rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+    let (key_tx, mut key_rx) = tokio::sync::mpsc::unbounded_channel::<io::Result<Event>>();
     let git_probe_root = agent.sandbox_root.clone();
     let probe_root = git_probe_root.clone();
     let mut git_probe = tokio::task::spawn_blocking(move || tui_git_summary(&probe_root));
@@ -13131,23 +13416,32 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
     let (key_kill_tx, key_kill_rx) = std::sync::mpsc::channel::<()>();
     let key_handle = std::thread::spawn(move || {
         loop {
-            if key_kill_rx.try_recv().is_ok() {
+            if !matches!(
+                key_kill_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ) {
                 break;
             }
             match cterm_event::poll(Duration::from_millis(80)) {
                 Ok(false) => continue,
                 Ok(true) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(error) => {
+                    let _ = key_tx.send(Err(error));
+                    break;
+                }
             }
             match cterm_event::read() {
                 Ok(ev) => {
-                    if key_tx.send(ev).is_err() {
+                    if key_tx.send(Ok(ev)).is_err() {
                         break;
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(error) => {
+                    let _ = key_tx.send(Err(error));
+                    break;
+                }
             }
         }
     });
@@ -13441,6 +13735,11 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
         }
     });
 
+    let mut tasks = TuiTasks {
+        agent: handle,
+        bridge,
+        interrupt: interrupt.clone(),
+    };
     let tick = Duration::from_millis(80);
     let mut last_tick = Instant::now();
     let mut burst = StreamBurst::default();
@@ -13507,19 +13806,16 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
             state.set_answer_width(width);
             state.seal_answer_progress(false);
             if state.visual_transaction_pending && width > 0 {
-                crossterm::execute!(terminal.backend_mut().inner, BeginSynchronizedUpdate)?;
-                let update = (|| {
+                synchronized_update(&mut terminal, |terminal| {
                     if transcript_requires_rebuild(&state, width) {
-                        purge_and_rebuild_transcript_inner(&mut terminal, &mut state, width)?;
+                        purge_and_rebuild_transcript_inner(terminal, &mut state, width)?;
                     }
                     if !transcript_requires_rebuild(&state, width) {
-                        flush_pending_insert(&mut terminal, &mut state, width)?;
+                        flush_pending_insert(terminal, &mut state, width)?;
                     }
                     terminal.draw(|f| draw(f, &mut state))?;
-                    Ok::<(), io::Error>(())
-                })();
-                let end = crossterm::execute!(terminal.backend_mut().inner, EndSynchronizedUpdate);
-                update.and(end)?;
+                    Ok(())
+                })?;
                 state.visual_transaction_pending = false;
             } else {
                 if transcript_requires_rebuild(&state, width) {
@@ -13540,7 +13836,7 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
         draw_next = true;
         tokio::select! {
             key = key_rx.recv() => {
-                let Some(ev) = key else { break };
+                let ev = terminal_input_event(key)?;
                 match ev {
                     Event::Key(k) => handle_key(
                         &mut state,
@@ -13577,33 +13873,24 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
     cancel_local_auth_secret(&mut state);
     state.clear_login_input();
 
-    // Shut down channels in the right order to avoid deadlock:
-    // 1. Drop in_tx so the bridge's in_rx.recv() returns None
-    // 2. Send Quit to agent via cmd_tx so it can break out of chat()
-    // 3. Drop cmd_tx so cmd_rx sees channel closed
+    // Stop forwarding input even if the startup Git probe still owns a sender.
+    tasks.bridge.abort();
     drop(in_tx);
     let _ = cmd_tx.send(FromTui::Quit);
     drop(cmd_tx);
 
-    // Graceful shutdown with a hard deadline.  If anything hangs, the
-    // deadline fires and we still restore the terminal before exiting.
-    let mut handle = handle;
-    let graceful = tokio::time::timeout(Duration::from_secs(2), async {
-        let _ = bridge.await;
-        let deadline = tokio::time::sleep(Duration::from_millis(800));
-        tokio::pin!(deadline);
-        loop {
-            tokio::select! {
-                _ = &mut handle => break,
-                _ = &mut deadline => return false,
-                Some(msg) = ev_rx.recv() => apply_tui_shutdown_message(&mut state, msg),
+    let deadline = tokio::time::sleep(Duration::from_millis(800));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut tasks.agent => break,
+            _ = &mut deadline => {
+                tasks.agent.abort();
+                break;
             }
+            Some(msg) = ev_rx.recv() => apply_tui_shutdown_message(&mut state, msg),
         }
-        true
-    })
-    .await;
-    if !matches!(graceful, Ok(true)) {
-        handle.abort();
     }
 
     // Stop producers before draining so noisy workers cannot extend shutdown.
@@ -13611,16 +13898,15 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
     while let Ok(msg) = ev_rx.try_recv() {
         apply_tui_shutdown_message(&mut state, msg);
     }
-    if terminal_has_render_area(&terminal).unwrap_or(false) {
-        if let Ok(width) = current_transcript_pane_width(&mut terminal, &state) {
-            if transcript_requires_rebuild(&state, width) {
-                let _ = purge_and_rebuild_transcript(&mut terminal, &mut state, width);
-            }
-            if !transcript_requires_rebuild(&state, width) {
-                let _ = flush_pending_insert(&mut terminal, &mut state, width);
-            }
+    if terminal_has_render_area(&terminal)? {
+        let width = current_transcript_pane_width(&mut terminal, &state)?;
+        if transcript_requires_rebuild(&state, width) {
+            purge_and_rebuild_transcript(&mut terminal, &mut state, width)?;
         }
-        let _ = terminal.draw(|f| draw(f, &mut state));
+        if !transcript_requires_rebuild(&state, width) {
+            flush_pending_insert(&mut terminal, &mut state, width)?;
+        }
+        terminal.draw(|f| draw(f, &mut state))?;
     }
 
     drop(key_rx);
@@ -13639,17 +13925,6 @@ pub async fn run(mut agent: Agent, initial_task: Option<String>) -> Result<()> {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
-    }
-
-    let _ = terminal.clear();
-    {
-        let mut out = io::stdout();
-        let _ = crossterm::execute!(
-            out,
-            crossterm::cursor::MoveToColumn(0),
-            crossterm::cursor::Show
-        );
-        let _ = out.flush();
     }
 
     drop(terminal);
@@ -13684,6 +13959,244 @@ mod tests {
     use super::*;
     use crate::provider::StoredCredential;
     use std::sync::atomic::AtomicBool;
+
+    #[cfg(unix)]
+    fn terminal_settings() -> libc::termios {
+        #[cfg(target_os = "macos")]
+        {
+            // Darwin sets PENDIN on canonical-mode restoration; FIONREAD settles it.
+            let mut pending: libc::c_int = -1;
+            assert_eq!(
+                unsafe { libc::ioctl(libc::STDIN_FILENO, libc::FIONREAD, &mut pending) },
+                0
+            );
+            assert_eq!(pending, 0, "fixture input queue must remain empty");
+        }
+        let mut settings: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut settings) },
+            0
+        );
+        settings
+    }
+
+    #[cfg(unix)]
+    fn assert_terminal_settings_restored(original: libc::termios) {
+        let restored = terminal_settings();
+        assert_eq!(restored.c_lflag, original.c_lflag);
+        assert_eq!(restored.c_iflag, original.c_iflag);
+        assert_eq!(restored.c_oflag, original.c_oflag);
+        assert_eq!(restored.c_cflag, original.c_cflag);
+        assert_eq!(restored.c_cc, original.c_cc);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_owner_restores_before_reporting_failures() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        const CHILD: &str = "DEXT_TEST_TERMINAL_PANIC_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let original = terminal_settings();
+            crate::install_panic_hook();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let result = runtime.block_on(run_terminal_owner(async {
+                let _terminal = TerminalGuard::new()?;
+                let _alternate = AlternateScreenGuard::new()?;
+                match mode.as_str() {
+                    "renderer" => {
+                        let mut terminal = OwnedTerminal::alternate(Terminal::with_options(
+                            ReplayBackend::new(CrosstermBackend::new(io::stdout())),
+                            TerminalOptions {
+                                viewport: Viewport::Fixed(Rect::new(0, 0, 10, 10)),
+                            },
+                        )?);
+                        terminal.hide_cursor()?;
+                        struct Payload;
+                        impl Drop for Payload {
+                            fn drop(&mut self) {
+                                panic!("private panic payload destructor");
+                            }
+                        }
+                        synchronized_update(&mut terminal, |_| std::panic::panic_any(Payload))
+                            .map_err(Into::into)
+                    }
+                    "io-error" => {
+                        Err(io::Error::other("injected terminal\x1b[?1049h I/O error").into())
+                    }
+                    "input-error" => {
+                        terminal_input_event(Some(Err(io::Error::from_raw_os_error(libc::EIO))))
+                            .map(|_| ())
+                    }
+                    "quit" => {
+                        let (ready, started) = tokio::sync::oneshot::channel();
+                        tokio::task::spawn_blocking(move || {
+                            let _ = ready.send(());
+                            loop {
+                                std::thread::park();
+                            }
+                        });
+                        started.await?;
+                        Ok(())
+                    }
+                    "worker" => {
+                        let _worker = tokio::spawn(async {
+                            panic!("private panic payload");
+                        });
+                        std::future::pending().await
+                    }
+                    _ => unreachable!(),
+                }
+            }));
+            let code = match mode.as_str() {
+                "io-error" | "input-error" => 1,
+                "quit" => 0,
+                _ => 101,
+            };
+            assert_eq!(result.0, code);
+            assert_terminal_settings_restored(original);
+            crate::exit_terminal_runtime(runtime, code);
+        }
+
+        for (mode, code) in [
+            ("renderer", 101),
+            ("worker", 101),
+            ("io-error", 1),
+            ("input-error", 1),
+            ("quit", 0),
+        ] {
+            let home = crate::main_tests::temp_test_dir("terminal-panic-home");
+            let _cleanup = crate::main_tests::RemoveDirOnDrop(home.clone());
+            let (mut read, write) = UnixStream::pair().unwrap();
+            let mut master = -1;
+            let mut slave = -1;
+            assert_eq!(
+                unsafe {
+                    libc::openpty(
+                        &mut master,
+                        &mut slave,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                0
+            );
+            let _master = unsafe { OwnedFd::from_raw_fd(master) };
+            let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "tui::tests::terminal_owner_restores_before_reporting_failures",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .env("DEXT_HOME", &home)
+                .env("DEXT_KEYBOARD_ENHANCEMENT", "1")
+                .stdin(Stdio::from(slave))
+                .stdout(Stdio::from(OwnedFd::from(write.try_clone().unwrap())))
+                .stderr(Stdio::from(OwnedFd::from(write)));
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1
+                        || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as libc::c_ulong, 0)
+                            == -1
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = command.spawn().unwrap();
+            drop(command);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("terminal panic regression timed out for {mode}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            use std::io::Read as _;
+            let mut output = String::new();
+            read.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            read.read_to_string(&mut output).unwrap();
+            assert_eq!(status.code(), Some(code), "{mode}: {output:?}");
+            let after = |needle| {
+                output
+                    .find(needle)
+                    .unwrap_or_else(|| panic!("missing {needle:?} in {mode}: {output:?}"))
+            };
+            if mode == "renderer" {
+                assert!(after("\x1b[?2026h") < after("\x1b[?2026l"));
+                assert!(after("\x1b[?2026l") < after("\x1b[?1049l"));
+            }
+            assert!(after("\x1b[?1049l") < after("\x1b[<1u"));
+            assert!(after("\x1b[<1u") < after("\x1b[?2004l"));
+            if code != 101 {
+                if code == 1 {
+                    let detail = if mode == "io-error" {
+                        "injected terminal I/O error"
+                    } else {
+                        "reading terminal input"
+                    };
+                    assert!(
+                        after("\x1b[?2004l")
+                            < after(&format!("Dext terminal session ended: {detail}"))
+                    );
+                    assert_eq!(output.matches("\x1b[?1049h").count(), 1, "{output:?}");
+                } else {
+                    assert!(!output.contains("Dext terminal session ended"));
+                }
+                assert!(!home.join("crashes").exists());
+                continue;
+            }
+            assert!(after("\x1b[?2004l") < after("Dext stopped after an internal panic"));
+            assert!(output.contains("[dext crash snapshot id: crash-"));
+            assert!(!output.contains("private panic payload"), "{output:?}");
+            let mut snapshots = std::fs::read_dir(home.join("crashes")).unwrap();
+            let snapshot = snapshots.next().unwrap().unwrap();
+            assert!(snapshots.next().is_none());
+            let body = std::fs::read_to_string(snapshot.path()).unwrap();
+            assert!(!body.contains("private panic payload"));
+            let json: Value = serde_json::from_str(&body).unwrap();
+            assert!(output.contains(json["id"].as_str().unwrap()));
+            assert_eq!(
+                json["location"]["file_sha256"],
+                crate::sha256_hex_str(file!())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stuck_snapshot_writer_does_not_delay_terminal_owner_exit() {
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let writer = persist_tui_snapshot(move || {
+            let _ = started.send(());
+            let _ = held.recv();
+            Some("late snapshot".into())
+        });
+        let (result, running) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(3), writer),
+            running,
+        );
+        drop(release);
+        running.expect("snapshot writer started");
+        assert_eq!(result.expect("snapshot wait must be bounded"), None);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -13775,24 +14288,6 @@ mod tests {
                 }
             }
         }
-        fn terminal_settings() -> libc::termios {
-            #[cfg(target_os = "macos")]
-            {
-                // Darwin sets PENDIN on canonical-mode restoration; FIONREAD settles it.
-                let mut pending: libc::c_int = -1;
-                assert_eq!(
-                    unsafe { libc::ioctl(libc::STDIN_FILENO, libc::FIONREAD, &mut pending) },
-                    0
-                );
-                assert_eq!(pending, 0, "fixture input queue must remain empty");
-            }
-            let mut settings: libc::termios = unsafe { std::mem::zeroed() };
-            assert_eq!(
-                unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut settings) },
-                0
-            );
-            settings
-        }
         // macOS can revoke the slave when its controlling-session child exits.
         let original = terminal_settings();
         for (fail_write, fail_flush) in [(true, 0), (false, 1), (false, 2)] {
@@ -13803,10 +14298,7 @@ mod tests {
             };
             assert!(TerminalGuard::with_output(&mut out).is_err());
             assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
-            let restored = terminal_settings();
-            assert_eq!(restored.c_lflag, original.c_lflag);
-            assert_eq!(restored.c_iflag, original.c_iflag);
-            assert_eq!(restored.c_oflag, original.c_oflag);
+            assert_terminal_settings_restored(original);
         }
     }
 

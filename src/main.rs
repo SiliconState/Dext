@@ -75,9 +75,9 @@ use session::{
     named_session_path_for_root, named_sessions_dir_for_root, new_session_id, parse_session_header,
     project_key, project_latest_session_path, project_scope_root, project_state_dir,
     read_session_header_line, release_registered_locks,
-    remove_stale_session_state_lock_under_guard, render_limited_csv, restore_terminal_if_tui,
-    session_artifacts_dir, session_latest_log_path, session_latest_session_path,
-    session_state_lock_is_live, session_state_lock_path, session_todo_path, unix_timestamp_secs,
+    remove_stale_session_state_lock_under_guard, render_limited_csv, session_artifacts_dir,
+    session_latest_log_path, session_latest_session_path, session_state_lock_is_live,
+    session_state_lock_path, session_todo_path, unix_timestamp_secs,
 };
 use tool_round::{ToolRoundContext, ToolRoundOutcome};
 use tools::{
@@ -25835,26 +25835,32 @@ fn main() -> Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(image::WORKER_ARG)) {
         std::process::exit(image::worker_main());
     }
-    agent_main()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(agent_main());
+    if let Some(exit) = result
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<tui::TerminalExit>())
+    {
+        exit_terminal_runtime(runtime, exit.0);
+    }
+    result
 }
 
-#[tokio::main]
+fn exit_terminal_runtime(runtime: tokio::runtime::Runtime, code: i32) -> ! {
+    // Give cancelled tasks time to drop their guards, without waiting forever
+    // for blocking work once the terminal has been restored.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    std::process::exit(code);
+}
+
 async fn agent_main() -> Result<()> {
     load_user_dotenv();
     fixup_path();
 
-    let default_panic = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore_terminal_if_tui();
-        release_registered_locks();
-        if panic_info_is_broken_pipe(info) {
-            std::process::exit(0);
-        }
-        if let Some(id) = write_crash_snapshot(info) {
-            eprintln!("{}", crash_snapshot_notice(&id));
-        }
-        default_panic(info);
-    }));
+    install_panic_hook();
 
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().is_some_and(|arg| arg == "hook-memo") {
@@ -26351,9 +26357,9 @@ async fn agent_main() -> Result<()> {
     }
 
     if will_use_tui {
-        let result = tui::run(agent, one_shot_task).await;
-        release_registered_locks();
-        return result;
+        // Agent locks are owned by the task. Do not unlink a lock while a
+        // cancelled task is still unwinding; dead-PID locks are reclaimable.
+        return Err(tui::run(agent, one_shot_task).await.into());
     }
 
     let interrupt = agent.interrupt.clone();

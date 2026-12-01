@@ -256,6 +256,192 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
 }
 
 #[test]
+fn tui_virtual_workspace_verification_preserves_the_live_composer() {
+    let temp = TempDir::new("dext-tui-virtual-workspace").expect("temp dir");
+    let sandbox = temp.path().join("sandbox");
+    let dext_home = temp.path().join("dext-home");
+    let home = temp.path().join("home");
+    for path in [&sandbox, &dext_home, &home] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(sandbox.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&sandbox)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("fixture git");
+        assert!(output.status.success(), "{output:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "Cargo.toml"]);
+    git(&[
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "user.name=Test",
+        "commit",
+        "-qm",
+        "base",
+    ]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut completed = 0;
+        while completed < 2 && Instant::now() < deadline {
+            let (mut stream, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) => panic!("mock accept: {error}"),
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let request = read_mock_openai_request(&mut stream);
+            let request = String::from_utf8_lossy(&request);
+            if !request.starts_with("POST /v1/chat/completions ") {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                continue;
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+            let frame = if completed == 0 {
+                let ready = serde_json::json!({"choices":[{"delta":{"reasoning_content":"Workspace fixture ready\n"},"finish_reason":null}]});
+                write!(stream, "data: {ready}\n\n").unwrap();
+                stream.flush().unwrap();
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                let arguments =
+                    serde_json::json!({"command":"cargo test --workspace --quiet"}).to_string();
+                serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"workspace-test","type":"function","function":{"name":"bash","arguments":arguments}}]},"finish_reason":"tool_calls"}]})
+            } else {
+                assert!(request.contains("permission denied by user"), "{request}");
+                serde_json::json!({"choices":[{"delta":{"content":"Workspace verification round returned: the Cargo test was not run because approval was denied."},"finish_reason":"stop"}]})
+            };
+            write!(stream, "data: {frame}\n\ndata: [DONE]\n\n").unwrap();
+            stream.flush().unwrap();
+            completed += 1;
+        }
+        assert_eq!(completed, 2, "mock tool round did not finish");
+    });
+
+    // Without approval, the fingerprint preflight still runs, but Cargo does not.
+    let mut pty = Pty::open(TUI_COLS, TUI_ROWS).unwrap();
+    let mut child = spawn_dext_with_env(
+        &pty,
+        &sandbox,
+        &dext_home,
+        &home,
+        &[("DEXT_BASE_URL", &base_url)],
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(5);
+    assert_visible(&mut pty, &mut child, "Type a request", timeout);
+    pty.write_all_retry(b"Check this workspace\r").unwrap();
+    assert_visible(&mut pty, &mut child, "Workspace fixture ready", timeout);
+    let draft_start = pty.capture.len();
+    pty.write_all_retry(b"\x1b[200~/compact 17\x1b[201~")
+        .unwrap();
+    assert_visible_since(&mut pty, &mut child, draft_start, "/compact 17", timeout);
+    release_tx.send(()).unwrap();
+    assert_visible(
+        &mut pty,
+        &mut child,
+        "Workspace verification round returned",
+        timeout,
+    );
+    // Wait for the turn-end summary before submitting a non-runtime slash command.
+    assert_visible(&mut pty, &mut child, "1 tool ·", timeout);
+    assert_eq!(
+        count_bytes(&pty.capture, b"\x1b[?2004l"),
+        0,
+        "terminal restored mid-session"
+    );
+
+    pty.write_all_retry(b"%\r").unwrap();
+    assert_visible(
+        &mut pty,
+        &mut child,
+        "compact threshold set to 17%",
+        timeout,
+    );
+    pty.write_all_retry(b"\x04").unwrap();
+    assert!(
+        wait_for_exit(&mut child, timeout, &mut pty)
+            .unwrap()
+            .success()
+    );
+    assert_no_crash_text(&pty.visible_text());
+    assert!(!dext_home.join("crashes").exists());
+    server.join().unwrap();
+}
+
+#[test]
+fn tui_signals_clear_the_inline_viewport_before_reporting_shutdown() {
+    for (signal, name) in [
+        (libc::SIGTERM, "SIGTERM"),
+        (libc::SIGINT, "SIGINT"),
+        (libc::SIGHUP, "SIGHUP"),
+    ] {
+        check_tui_signal_shutdown(signal, name);
+    }
+}
+
+fn check_tui_signal_shutdown(signal: libc::c_int, name: &str) {
+    let temp = TempDir::new("dext-tui-signal").unwrap();
+    let sandbox = temp.path().join("sandbox");
+    let dext_home = temp.path().join("dext-home");
+    let home = temp.path().join("home");
+    for path in [&sandbox, &dext_home, &home] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let mut pty = Pty::open(TUI_COLS, TUI_ROWS).unwrap();
+    let mut child = spawn_dext(&pty, &sandbox, &dext_home, &home).unwrap();
+    let timeout = Duration::from_secs(5);
+    assert_visible(&mut pty, &mut child, "Type a request", timeout);
+    // A bracketed paste renders in one input event instead of per-key deltas.
+    pty.write_all_retry(b"\x1b[200~unsent draft\x1b[201~")
+        .unwrap();
+    assert_visible(&mut pty, &mut child, "unsent draft", timeout);
+
+    let offset = pty.capture.len();
+    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
+    let status = wait_for_exit(&mut child, timeout, &mut pty).unwrap();
+    let output = String::from_utf8_lossy(&pty.capture[offset..]);
+    assert_eq!(status.code(), Some(128 + signal), "{output:?}");
+    let clear = output
+        .find("\x1b[J")
+        .or_else(|| output.find("\x1b[0J"))
+        .expect("clear the inline viewport");
+    let reset = output.find("\x1b[?2004l").expect("restore bracketed paste");
+    let notice = output
+        .find(&format!("Dext stopped after {name}"))
+        .expect("signal notice");
+    assert!(clear < reset && reset < notice, "{output:?}");
+    assert!(
+        !output.contains("\x1b[3J"),
+        "shutdown must not purge scrollback"
+    );
+    assert_no_crash_text(&output);
+    assert!(!dext_home.join("crashes").exists());
+}
+
+#[test]
 fn tui_resize_keeps_inline_session_responsive_and_dsr_bounded() {
     let temp = TempDir::new("dext-tui-resize").expect("temp dir");
     let sandbox = temp.path().join("sandbox");

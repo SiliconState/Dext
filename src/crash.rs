@@ -4,6 +4,7 @@
 
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
+use tokio::sync::mpsc;
 
 use serde_json::{Value, json};
 
@@ -254,13 +255,62 @@ pub(crate) fn crash_snapshot_notice(id: &str) -> String {
     format!("[dext crash snapshot id: {id}]")
 }
 
-pub(crate) fn write_crash_snapshot(info: &std::panic::PanicHookInfo<'_>) -> Option<String> {
-    let id = new_crash_id()?;
-    let path = dext_state_dir().join("crashes").join(format!("{id}.json"));
-    let location = info
-        .location()
-        .map(|loc| (loc.file(), loc.line(), loc.column()));
-    let body = crash_snapshot_body(&id, location);
-    write_private_crash_snapshot(&path, &body).ok()?;
-    Some(id)
+pub(crate) struct CrashSnapshot {
+    id: String,
+    body: Value,
+}
+
+impl CrashSnapshot {
+    pub(crate) fn capture(info: &std::panic::PanicHookInfo<'_>) -> Option<Self> {
+        let id = new_crash_id()?;
+        let location = info
+            .location()
+            .map(|loc| (loc.file(), loc.line(), loc.column()));
+        let body = crash_snapshot_body(&id, location);
+        Some(Self { id, body })
+    }
+
+    pub(crate) fn persist(self) -> Option<String> {
+        let path = dext_state_dir()
+            .join("crashes")
+            .join(format!("{}.json", self.id));
+        write_private_crash_snapshot(&path, &self.body).ok()?;
+        Some(self.id)
+    }
+}
+
+// The CLI runs at most one TUI. Keep the route installed through process exit:
+// a worker unwinding after renderer teardown must not fall back to stderr.
+static TUI_CRASHES: OnceLock<mpsc::Sender<Option<CrashSnapshot>>> = OnceLock::new();
+
+pub(crate) fn route_tui_crashes() -> anyhow::Result<mpsc::Receiver<Option<CrashSnapshot>>> {
+    let (tx, rx) = mpsc::channel(1);
+    TUI_CRASHES
+        .set(tx)
+        .map_err(|_| anyhow::anyhow!("TUI crash route was already installed"))?;
+    Ok(rx)
+}
+
+pub(crate) fn install_panic_hook() {
+    use std::io::Write as _;
+
+    let default_panic = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(tx) = TUI_CRASHES.get() {
+            // In particular, do not do filesystem I/O or take session locks on
+            // the crashing thread. A full or closed route needs no fallback.
+            if let Ok(permit) = tx.try_reserve() {
+                permit.send(CrashSnapshot::capture(info));
+            }
+            return;
+        }
+        if panic_info_is_broken_pipe(info) {
+            crate::session::release_registered_locks();
+            std::process::exit(0);
+        }
+        if let Some(id) = CrashSnapshot::capture(info).and_then(CrashSnapshot::persist) {
+            let _ = writeln!(io::stderr(), "{}", crash_snapshot_notice(&id));
+        }
+        default_panic(info);
+    }));
 }
