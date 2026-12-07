@@ -3520,11 +3520,22 @@ fn wsl_lifecycle_flag(command: &str) -> Option<String> {
         if !shell_command_basename(word).eq_ignore_ascii_case("wsl") {
             return None;
         }
-        words[idx + 1..]
-            .iter()
-            .take_while(|arg| arg.starts_with('-') && !matches!(**arg, "-e" | "--exec" | "--"))
-            .map(|arg| arg.to_ascii_lowercase())
-            .find(|arg| WSL_LIFECYCLE_FLAGS.contains(&arg.as_str()))
+        let mut args = words[idx + 1..].iter();
+        while let Some(raw) = args.next() {
+            let arg = raw.to_ascii_lowercase();
+            if WSL_LIFECYCLE_FLAGS.contains(&arg.as_str()) {
+                return Some(arg);
+            }
+            match arg.as_str() {
+                "-e" | "--exec" | "--" => break,
+                "-d" | "--distribution" | "-u" | "--user" | "--cd" => {
+                    args.next();
+                }
+                _ if arg.starts_with('-') => {}
+                _ => break,
+            }
+        }
+        None
     })
 }
 

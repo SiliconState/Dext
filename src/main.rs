@@ -71,13 +71,12 @@ use session::session_sudo_dir;
 use session::{
     SessionLockOperationGuard, SessionStateLock, append_log_event, atomic_write_bytes,
     atomic_write_secret, canonicalize_read_tool_path, dext_state_dir, expand_user_path,
-    is_valid_session_id, latest_session_path, list_session_records_for_root,
-    named_session_path_for_root, named_sessions_dir_for_root, new_session_id, parse_session_header,
-    project_key, project_latest_session_path, project_scope_root, project_state_dir,
-    read_session_header_line, release_registered_locks,
-    remove_stale_session_state_lock_under_guard, render_limited_csv, session_artifacts_dir,
-    session_latest_log_path, session_latest_session_path, session_state_lock_is_live,
-    session_state_lock_path, session_todo_path, unix_timestamp_secs,
+    is_valid_session_id, latest_session_path, named_session_path_for_root,
+    named_sessions_dir_for_root, new_session_id, parse_session_header, project_key,
+    project_latest_session_path, project_scope_root, project_state_dir, read_session_header_line,
+    release_registered_locks, remove_stale_session_state_lock_under_guard, render_limited_csv,
+    session_artifacts_dir, session_latest_log_path, session_latest_session_path,
+    session_state_lock_is_live, session_state_lock_path, session_todo_path, unix_timestamp_secs,
 };
 use tool_round::{ToolRoundContext, ToolRoundOutcome};
 use tools::{
@@ -556,14 +555,15 @@ async fn read_stream_next_chunk(
          ),
     interrupt: &AtomicBool,
     interrupted_msg: &str,
+    ticker: &mut tokio::time::Interval,
 ) -> Result<Option<bytes::Bytes>> {
     use futures_util::StreamExt;
-    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(25));
     loop {
         if interrupt.load(Ordering::SeqCst) {
             anyhow::bail!("{interrupted_msg}");
         }
         tokio::select! {
+            biased;
             chunk = stream.next() => {
                 return match chunk {
                     Some(Ok(chunk)) => Ok(Some(chunk)),
@@ -1189,17 +1189,28 @@ fn error_result_content(block: &Block) -> Option<&str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileSignature {
     len: u64,
-    modified_ns: Option<u128>,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
 }
 
 fn file_signature_from_metadata(metadata: &std::fs::Metadata) -> FileSignature {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt as _;
     FileSignature {
         len: metadata.len(),
-        modified_ns: metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos()),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        identity: (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ),
+        #[cfg(not(unix))]
+        created: metadata.created().ok(),
     }
 }
 
@@ -1212,10 +1223,19 @@ struct CachedReadFile {
 
 #[derive(Debug, Default)]
 struct ReadFileCache {
+    accounted_bytes: usize,
     files: HashMap<PathBuf, CachedReadFile>,
 }
 
 impl ReadFileCache {
+    const MAX_FILES: usize = 64;
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+
+    fn clear(&mut self) {
+        self.files.clear();
+        self.accounted_bytes = 0;
+    }
+
     fn get_window(
         &self,
         path: &Path,
@@ -1261,6 +1281,24 @@ impl ReadFileCache {
         lines: Vec<(usize, String)>,
         eof_at: Option<usize>,
     ) {
+        if signature.modified.is_none() {
+            return;
+        }
+        // Charge conservatively for per-line and map allocation overhead as well as text.
+        let cost = lines
+            .iter()
+            .fold(path.as_os_str().len() + 128, |cost, (_, line)| {
+                cost.saturating_add(line.capacity()).saturating_add(64)
+            });
+        if cost > Self::MAX_BYTES {
+            return;
+        }
+        if self.accounted_bytes.saturating_add(cost) > Self::MAX_BYTES
+            || (self.files.len() >= Self::MAX_FILES && !self.files.contains_key(&path))
+        {
+            self.clear();
+        }
+        self.accounted_bytes += cost;
         let cached = self.files.entry(path).or_default();
         if cached.signature != Some(signature) {
             *cached = CachedReadFile {
@@ -1681,6 +1719,9 @@ fn route_interactive_input_line(
     if trimmed.is_empty() {
         *pending_secret_send = None;
         return InteractiveInputRoute::Dropped;
+    }
+    if is_login_cancel_command(&trimmed) && !agent_busy.load(Ordering::SeqCst) {
+        provider::interrupt_active_oauth_login();
     }
     if agent_busy.load(Ordering::SeqCst) {
         *pending_secret_send = None;
@@ -4444,6 +4485,7 @@ fn run_sync_command_limited_with_scratch(
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     configure_std_process_group(&mut cmd);
+    let started = std::time::Instant::now();
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn {spawn_label}: {e}"))?;
@@ -4485,56 +4527,76 @@ fn run_sync_command_limited_with_scratch(
         }
     };
 
-    if let Some(data) = stdin_data
-        && let Some(mut si) = child.stdin.take()
-        && let Err(error) = si.write_all(data.as_bytes())
-    {
-        process_tree.terminate_std_child(&mut child);
-        let _ = out_handle.join();
-        let _ = err_handle.join();
-        return Err(format!("failed to write {spawn_label} stdin: {error}"));
-    }
-
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                process_tree.terminate_after_root_exit();
-                break status;
-            }
-            Ok(None) => {}
-            Err(e) => {
+    let status = std::thread::scope(|scope| {
+        let mut writer = if let Some(data) = stdin_data {
+            let Some(mut stdin) = child.stdin.take() else {
                 process_tree.terminate_std_child(&mut child);
-                let _ = out_handle.join();
-                let _ = err_handle.join();
-                return Err(format!("wait failed: {e}"));
+                return Err(format!("{spawn_label} did not provide piped input"));
+            };
+            match std::thread::Builder::new()
+                .name("dext-child-stdin".to_string())
+                .spawn_scoped(scope, move || stdin.write_all(data.as_bytes()))
+            {
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    process_tree.terminate_std_child(&mut child);
+                    return Err(format!("start {spawn_label} stdin writer: {error}"));
+                }
             }
-        }
-        if started.elapsed() >= timeout {
-            process_tree.terminate_std_child(&mut child);
-            let out = out_handle
+        } else {
+            None
+        };
+        let join_writer = |handle: std::thread::ScopedJoinHandle<'_, io::Result<()>>| {
+            handle
                 .join()
-                .map_err(|_| "stdout reader panicked".to_string())??;
-            let err = err_handle
-                .join()
-                .map_err(|_| "stderr reader panicked".to_string())??;
-            return Err(format!(
-                "timed out after {}s running {spawn_label}\n--- stdout ---\n{}--- stderr ---\n{}",
-                timeout.as_secs(),
-                out.render("stdout"),
-                err.render("stderr"),
-            ));
+                .map_err(|_| "stdin writer panicked".to_string())?
+                .map_err(|error| format!("failed to write {spawn_label} stdin: {error}"))
+        };
+        let mut backoff = Duration::from_micros(200);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    process_tree.terminate_after_root_exit();
+                    if let Some(handle) = writer.take() {
+                        join_writer(handle)?;
+                    }
+                    return Ok(Some(status));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    process_tree.terminate_std_child(&mut child);
+                    return Err(format!("wait failed: {error}"));
+                }
+            }
+            if writer.as_ref().is_some_and(|handle| handle.is_finished())
+                && let Err(error) = join_writer(writer.take().expect("finished writer"))
+            {
+                process_tree.terminate_std_child(&mut child);
+                return Err(error);
+            }
+            if started.elapsed() >= timeout {
+                // Reap before the scope joins a writer blocked on the child's pipe.
+                process_tree.terminate_std_child(&mut child);
+                return Ok(None);
+            }
+            std::thread::sleep(backoff.min(timeout.saturating_sub(started.elapsed())));
+            backoff = (backoff * 2).min(Duration::from_millis(10));
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    };
+    });
 
-    let out = out_handle
-        .join()
-        .map_err(|_| "stdout reader panicked".to_string())??;
-    let err = err_handle
-        .join()
-        .map_err(|_| "stderr reader panicked".to_string())??;
-    Ok((out, err, status.code().unwrap_or(-1)))
+    let out = out_handle.join();
+    let err = err_handle.join();
+    let status = status?;
+    let out = out.map_err(|_| "stdout reader panicked".to_string())??;
+    let err = err.map_err(|_| "stderr reader panicked".to_string())??;
+    match status {
+        Some(status) => Ok((out, err, status.code().unwrap_or(-1))),
+        None => Err(format!(
+            "timed out after {timeout:?} running {spawn_label}\n--- stdout ---\n{}--- stderr ---\n{}",
+            out.render("stdout"),
+            err.render("stderr"),
+        )),
+    }
 }
 
 fn run_sync_command_limited(
@@ -4926,7 +4988,6 @@ fn build_provider_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(provider_connect_timeout())
         .no_gzip()
-        .no_brotli()
         .http1_only()
         .build()
         .expect("build provider HTTP client")
@@ -6019,7 +6080,10 @@ fn http_tool_blocked_addrs_reason(host: &str, addrs: &[SocketAddr]) -> Option<St
 
 fn http_tool_metadata_host(host: &str) -> bool {
     let normalized = host.trim_end_matches('.').to_ascii_lowercase();
-    matches!(normalized.as_str(), "metadata" | "metadata.google.internal")
+    matches!(
+        normalized.as_str(),
+        "metadata" | "metadata.google.internal" | "metadata.goog" | "instance-data.ec2.internal"
+    )
 }
 
 fn http_tool_blocked_ip_reason(ip: IpAddr) -> Option<&'static str> {
@@ -6029,21 +6093,32 @@ fn http_tool_blocked_ip_reason(ip: IpAddr) -> Option<&'static str> {
             if v6.is_unspecified() {
                 return Some("IPv6 unspecified address");
             }
+            if v6.is_loopback() {
+                return (!http_tool_allow_loopback()).then_some("IPv6 loopback address");
+            }
+            let segments = v6.segments();
+            let first = segments[0];
+            if segments[..3] == [0x64, 0xff9b, 1] || first == 0x2002 || segments[..2] == [0x2001, 0]
+            {
+                return Some("IPv6 translation or tunneling prefix");
+            }
+            if segments[..4] == [0x100, 0, 0, 0] {
+                return Some("IPv6 discard-only address");
+            }
             if let Some(v4) = http_tool_ipv6_embedded_ipv4(v6)
                 && http_tool_blocked_ipv4_reason(v4).is_some()
             {
                 return Some("IPv4-embedded IPv6 blocked address");
             }
-            let first = v6.segments()[0];
-            if v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
-                return (!http_tool_allow_link_local()).then_some("AWS IPv6 metadata address");
+            if v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                && !http_tool_allow_link_local()
+            {
+                return Some("AWS IPv6 metadata address");
             }
             if v6.is_multicast() {
                 return Some("IPv6 multicast address");
             }
-            if v6.is_loopback() && !http_tool_allow_loopback() {
-                Some("IPv6 loopback address")
-            } else if first & 0xfe00 == 0xfc00 && !http_tool_allow_private() {
+            if first & 0xfe00 == 0xfc00 && !http_tool_allow_private() {
                 Some("IPv6 unique-local address")
             } else if first & 0xffc0 == 0xfec0 && !http_tool_allow_private() {
                 Some("IPv6 deprecated site-local address")
@@ -6062,7 +6137,7 @@ fn http_tool_ipv4_is_shared(v4: Ipv4Addr) -> bool {
 }
 
 fn http_tool_blocked_ipv4_reason(v4: Ipv4Addr) -> Option<&'static str> {
-    let [first, _, _, _] = v4.octets();
+    let [first, second, third, _] = v4.octets();
     if first == 0 {
         return Some("IPv4 current-network address");
     }
@@ -6072,12 +6147,16 @@ fn http_tool_blocked_ipv4_reason(v4: Ipv4Addr) -> Option<&'static str> {
     if v4.is_multicast() {
         return Some("IPv4 multicast address");
     }
-    if v4 == Ipv4Addr::new(100, 100, 100, 200) {
-        return (!http_tool_allow_link_local()).then_some("cloud metadata address");
+    if first >= 240
+        || (first == 192 && second == 0 && third == 0)
+        || (first == 198 && matches!(second, 18 | 19))
+    {
+        return Some("IPv4 reserved or special-use address");
     }
-    if v4.is_unspecified() {
-        Some("IPv4 unspecified address")
-    } else if v4.is_loopback() && !http_tool_allow_loopback() {
+    if v4 == Ipv4Addr::new(100, 100, 100, 200) && !http_tool_allow_link_local() {
+        return Some("cloud metadata address");
+    }
+    if v4.is_loopback() && !http_tool_allow_loopback() {
         Some("IPv4 loopback address")
     } else if v4.is_link_local() && !http_tool_allow_link_local() {
         Some("IPv4 link-local address")
@@ -6092,7 +6171,10 @@ fn http_tool_blocked_ipv4_reason(v4: Ipv4Addr) -> Option<&'static str> {
 
 fn http_tool_ipv6_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     let segments = v6.segments();
-    if segments[..5] != [0, 0, 0, 0, 0] || !matches!(segments[5], 0 | 0xffff) {
+    let mapped_or_compatible =
+        segments[..5] == [0, 0, 0, 0, 0] && matches!(segments[5], 0 | 0xffff);
+    let well_known_nat64 = segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+    if !mapped_or_compatible && !well_known_nat64 {
         return None;
     }
     Some(Ipv4Addr::new(
@@ -6545,8 +6627,17 @@ async fn read_http_response_limited(
     };
     let mut stream = resp.bytes_stream();
     let mut capture = LimitedByteCapture::new(capture_cap);
+    let mut interrupt_tick = tokio::time::interval(Duration::from_millis(25));
+    interrupt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        match read_stream_next_chunk(&mut stream, &interrupt, "killed by interrupt (^C)").await {
+        match read_stream_next_chunk(
+            &mut stream,
+            &interrupt,
+            "killed by interrupt (^C)",
+            &mut interrupt_tick,
+        )
+        .await
+        {
             Ok(Some(chunk)) => {
                 let remaining = read_ceiling.saturating_sub(capture.observed_bytes);
                 let take = remaining.min(chunk.len());
@@ -8156,7 +8247,11 @@ fn execute_tool_with_cache_for_context(
             } else {
                 text_tool_capture_cap(context_mode)
             };
-            let metadata = regular_file_metadata(&path)?;
+            if interrupt.is_some_and(|interrupt| interrupt.load(Ordering::Relaxed)) {
+                return Err("read_file interrupted by user".to_string());
+            }
+            let (file, metadata) = session::open_regular_file(&path)
+                .map_err(|error| format!("reading {}: {error}", path.display()))?;
             let signature = file_signature_from_metadata(&metadata);
 
             if let (Some(limit), Some(cache)) = (limit, read_cache)
@@ -8166,7 +8261,6 @@ fn execute_tool_with_cache_for_context(
                 return Ok(out);
             }
 
-            let file = std::fs::File::open(&path).map_err(|e| format!("{e}"))?;
             let mut reader = std::io::BufReader::new(file);
             let mut capture = LimitedTextCapture::new(cap);
             let mut emitted = 0usize;
@@ -8192,12 +8286,12 @@ fn execute_tool_with_cache_for_context(
                 }
 
                 let next_line_no = line_no.saturating_add(1);
-                let prefix = format!("{next_line_no}\t");
+                let prefix = (next_line_no >= offset).then(|| format!("{next_line_no}\t"));
                 let retain_limit = if next_line_no < offset {
                     0
                 } else {
                     cap.saturating_sub(capture.kept.len())
-                        .saturating_sub(prefix.len())
+                        .saturating_sub(prefix.as_ref().map_or(0, String::len))
                         .saturating_sub(1)
                 };
                 let Some((line, observed_line_bytes, truncated)) =
@@ -8206,9 +8300,7 @@ fn execute_tool_with_cache_for_context(
                     break;
                 };
                 line_no = next_line_no;
-                if line_no < offset {
-                    continue;
-                }
+                let Some(prefix) = prefix else { continue };
                 let rendered = format!("{prefix}{line}\n");
                 let observed_rendered_bytes = prefix
                     .len()
@@ -8231,9 +8323,14 @@ fn execute_tool_with_cache_for_context(
                 eof_at = Some(line_no);
             }
             if let Some(cache) = read_cache
+                && reader
+                    .get_ref()
+                    .metadata()
+                    .ok()
+                    .is_some_and(|meta| file_signature_from_metadata(&meta) == signature)
                 && let Ok(mut cache) = cache.lock()
             {
-                cache.record_window(path.clone(), signature, cached_lines, eof_at);
+                cache.record_window(path, signature, cached_lines, eof_at);
             }
 
             if let Some(next_offset) = next_offset {
@@ -8293,44 +8390,38 @@ fn execute_tool_with_cache_for_context(
                 read_file_explicit_capture_cap(context_mode),
             )
         }
-        "write_file" => {
-            let prepared = prepared_mutation
-                .ok_or("internal error: write_file dispatch is missing its prepared mutation")?;
-            let path = prepared.path().to_path_buf();
-            let before = (!prepared.is_new_file()).then(|| prepared.before_text().to_string());
-            let after = prepared.after_text().to_string();
+        "write_file" | "edit_file" | "multi_edit" => {
+            let prepared = prepared_mutation.ok_or_else(|| {
+                format!("internal error: {name} dispatch is missing its prepared mutation")
+            })?;
+            let count = if name == "multi_edit" {
+                input["edits"]
+                    .as_array()
+                    .ok_or("missing edits array")?
+                    .len()
+            } else {
+                1
+            };
             mutation_preview::apply_prepared_mutation(root, &prepared)?;
-            Ok(write_file_result_with_diff(
-                &path,
-                root,
-                before.as_deref(),
-                &after,
-            ))
-        }
-        "edit_file" => {
-            let prepared = prepared_mutation
-                .ok_or("internal error: edit_file dispatch is missing its prepared mutation")?;
-            let path = prepared.path().to_path_buf();
-            let before = prepared.before_text().to_string();
-            let after = prepared.after_text().to_string();
-            mutation_preview::apply_prepared_mutation(root, &prepared)?;
-            Ok(edit_result_with_diff(1, &path, root, &before, &after))
-        }
-        "multi_edit" => {
-            let edits = input["edits"].as_array().ok_or("missing edits array")?;
-            let prepared = prepared_mutation
-                .ok_or("internal error: multi_edit dispatch is missing its prepared mutation")?;
-            let path = prepared.path().to_path_buf();
-            let before = prepared.before_text().to_string();
-            let after = prepared.after_text().to_string();
-            mutation_preview::apply_prepared_mutation(root, &prepared)?;
-            Ok(edit_result_with_diff(
-                edits.len(),
-                &path,
-                root,
-                &before,
-                &after,
-            ))
+            if let Some(cache) = read_cache
+                && let Ok(mut cache) = cache.lock()
+            {
+                cache.clear();
+            }
+            let path = prepared.path();
+            let after = prepared.after_text();
+            if name == "write_file" {
+                let before = (!prepared.is_new_file()).then(|| prepared.before_text());
+                Ok(write_file_result_with_diff(path, root, before, after))
+            } else {
+                Ok(edit_result_with_diff(
+                    count,
+                    path,
+                    root,
+                    prepared.before_text(),
+                    after,
+                ))
+            }
         }
         "bash" => Err("bash must go through execute_bash_async".to_string()),
         "git_commit" => Err("git_commit must go through execute_git_commit_async".to_string()),
@@ -13136,6 +13227,15 @@ fn slash_command_name(text: &str) -> Option<&str> {
     .then_some(cmd)
 }
 
+fn is_login_cancel_command(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    words.next() == Some("/login")
+        && words
+            .next()
+            .is_some_and(|arg| arg.eq_ignore_ascii_case("cancel"))
+        && words.next().is_none()
+}
+
 fn is_slash_command(text: &str) -> bool {
     slash_command_name(text).is_some()
 }
@@ -15787,6 +15887,9 @@ impl Agent {
         git_checkpoints::normalize_existing_checkpoint_storage(&root)
             .map_err(anyhow::Error::msg)?;
         self.retire_background_session("sandbox")?;
+        if let Ok(mut cache) = self.read_cache.lock() {
+            cache.clear();
+        }
 
         let root_changed = self.sandbox_root != root;
         let project_changed = project_key(&self.sandbox_root) != project_key(&root);
@@ -18197,10 +18300,11 @@ impl Agent {
                 session::SESSION_HEADER_MAX_BYTES
             );
         }
-        let mut data = Vec::new();
-        writeln!(&mut data, "{header}")?;
+        let mut data = header.into_bytes();
+        data.push(b'\n');
         for m in &self.history {
-            writeln!(&mut data, "{}", serde_json::to_string(m)?)?;
+            serde_json::to_writer(&mut data, m)?;
+            data.push(b'\n');
         }
         // Transcripts carry whatever the user typed and every tool output;
         // treat them as secrets (0600) so a leaked credential in the
@@ -19153,9 +19257,10 @@ impl Agent {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(25));
         let result = loop {
             if self.interrupt.load(Ordering::SeqCst) {
-                worker.cancel.store(true, Ordering::SeqCst);
+                worker.request_cancel();
             }
             tokio::select! {
+                biased;
                 result = &mut worker.task => break result.context("summary worker join")?,
                 _ = tick.tick() => {}
             }
@@ -19175,6 +19280,7 @@ impl Agent {
         }
         if result.is_err() {
             self.session_usage.add(usage);
+            self.ensure_session_usage_cost();
             self.sink.emit(AgentEvent::UsageUpdate {
                 turn: Usage::default(),
                 session: self.session_usage,
@@ -20556,12 +20662,14 @@ impl Agent {
              ),
         interrupted_msg: &str,
         idle_timeout: std::time::Duration,
+        ticker: &mut tokio::time::Interval,
+        mut idle_deadline: std::pin::Pin<&mut tokio::time::Sleep>,
     ) -> Result<Option<bytes::Bytes>> {
         use futures_util::StreamExt;
 
-        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(25));
-        let idle_deadline = tokio::time::sleep(idle_timeout);
-        tokio::pin!(idle_deadline);
+        idle_deadline
+            .as_mut()
+            .reset(tokio::time::Instant::now() + idle_timeout);
         loop {
             if self.interrupt.load(Ordering::SeqCst) {
                 anyhow::bail!("{interrupted_msg}");
@@ -20610,9 +20718,19 @@ impl Agent {
             .capture_openai_reasoning(chat_reasoning_enabled);
         let mut stream = resp.bytes_stream();
         let idle_timeout = self.stream_idle_timeout();
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(25));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let idle_deadline = tokio::time::sleep(idle_timeout);
+        tokio::pin!(idle_deadline);
 
         while let Some(chunk) = self
-            .read_stream_next_chunk(&mut stream, "interrupted by user", idle_timeout)
+            .read_stream_next_chunk(
+                &mut stream,
+                "interrupted by user",
+                idle_timeout,
+                &mut ticker,
+                idle_deadline.as_mut(),
+            )
             .await?
         {
             for frame in decoder.push(&chunk)? {
@@ -20968,31 +21086,46 @@ fn render_session_listing_width(root: &Path, width: Option<usize>) -> String {
     use std::fmt::Write as _;
     let opts = list_render::ListOptions::detect_with_width(false, width);
 
-    let latest_path = latest_session_path(root);
     let sessions_root = named_sessions_dir_for_root(root);
-
-    let mut autosaved_sessions: Vec<(String, PathBuf, Option<std::time::SystemTime>)> =
-        std::fs::read_dir(&sessions_root)
-            .ok()
-            .into_iter()
-            .flat_map(|entries| entries.filter_map(|e| e.ok()))
-            .filter_map(|entry| {
-                let path = entry.path().join(format!("{LATEST_SESSION_NAME}.jsonl"));
-                if !path.exists() {
-                    return None;
+    let leaf = format!("{LATEST_SESSION_NAME}.jsonl");
+    let legacy = sessions_root.join(&leaf);
+    let legacy_stat = session::session_file_modified(&legacy);
+    let mut newest = legacy_stat.flatten().map(|time| (time, legacy.clone()));
+    let mut autosaved_count = 0usize;
+    let mut autosaved_sessions = Vec::with_capacity(SLASH_LIST_LIMIT + 1);
+    let named_records = (|| -> Result<Vec<_>> {
+        let entries = match std::fs::read_dir(&sessions_root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut named_records = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                let path = path.join(&leaf);
+                if let Some(modified) = session::session_file_modified(&path) {
+                    session::consider_latest_session(&mut newest, &path, modified);
+                    autosaved_count += 1;
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let rank = (std::cmp::Reverse(modified), name, path);
+                    let pos = autosaved_sessions.partition_point(|item| item < &rank);
+                    if pos < SLASH_LIST_LIMIT {
+                        autosaved_sessions.insert(pos, rank);
+                        autosaved_sessions.truncate(SLASH_LIST_LIMIT);
+                    }
                 }
-                let name = entry.file_name().to_string_lossy().to_string();
-                let modified = path.metadata().ok().and_then(|m| m.modified().ok());
-                Some((name, path, modified))
-            })
-            .collect();
-    autosaved_sessions.sort_by_key(|(_, _, modified)| std::cmp::Reverse(*modified));
-
-    let named_records = list_session_records_for_root(root);
-
-    let latest_exists = latest_path.exists();
+            } else if let Some(record) = session::named_session_record(path) {
+                named_records.push(record);
+            }
+        }
+        named_records.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(named_records)
+    })();
+    let latest_exists = newest.is_some() || legacy_stat.is_some();
+    let latest_path = newest.map_or(legacy, |(_, path)| path);
     let total = (if latest_exists { 1 } else { 0 })
-        + autosaved_sessions.len()
+        + autosaved_count
         + named_records.as_ref().map(|r| r.len()).unwrap_or(0);
     let mut out = String::new();
     let _ = write!(
@@ -21029,15 +21162,15 @@ fn render_session_listing_width(root: &Path, width: Option<usize>) -> String {
             opts.effective_width(),
         );
     } else {
-        for (name, path, _) in autosaved_sessions.iter().take(SLASH_LIST_LIMIT) {
+        for (_, name, path) in &autosaved_sessions {
             out.push_str(&render_session_entry(path, name, &opts, root));
         }
-        if autosaved_sessions.len() > SLASH_LIST_LIMIT {
+        if autosaved_count > SLASH_LIST_LIMIT {
             list_render::write_wrapped(
                 &mut out,
                 &format!(
                     "… [{} more session dirs omitted]",
-                    autosaved_sessions.len() - SLASH_LIST_LIMIT
+                    autosaved_count - SLASH_LIST_LIMIT
                 ),
                 2,
                 opts.effective_width(),
@@ -21871,8 +22004,9 @@ fn doctor_read_json(path: &Path, max_bytes: u64) -> std::result::Result<Option<V
         ));
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    std::fs::File::open(path)
+    session::open_regular_file(path)
         .map_err(|_| "state file is unreadable".to_string())?
+        .0
         .take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "state file is unreadable".to_string())?;
@@ -21887,9 +22021,8 @@ fn doctor_read_json(path: &Path, max_bytes: u64) -> std::result::Result<Option<V
 }
 
 fn doctor_latest_session_path(root: &Path) -> std::result::Result<PathBuf, String> {
-    const SESSION_ENTRY_LIMIT: usize = 256;
     let sessions_dir = session::latest_sessions_dir(root);
-    let legacy = session::project_latest_session_path(root);
+    let legacy = sessions_dir.join(format!("{LATEST_SESSION_NAME}.jsonl"));
     match std::fs::symlink_metadata(&sessions_dir) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err("latest-session directory is a symlink".to_string());
@@ -21918,15 +22051,8 @@ fn doctor_latest_session_path(root: &Path) -> std::result::Result<PathBuf, Strin
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(legacy),
         Err(_) => return Err("latest-session directory is unreadable".to_string()),
     };
-    let mut inspected = 0usize;
     for entry in entries {
         let entry = entry.map_err(|_| "latest-session directory is unreadable".to_string())?;
-        inspected += 1;
-        if inspected > SESSION_ENTRY_LIMIT {
-            return Err(format!(
-                "latest-session directory exceeds the {SESSION_ENTRY_LIMIT}-entry inspection bound"
-            ));
-        }
         let file_type = entry
             .file_type()
             .map_err(|_| "latest-session entry metadata is unreadable".to_string())?;
@@ -21984,12 +22110,12 @@ fn doctor_latest_session(root: &Path, findings: &mut Vec<DoctorFinding>) -> Opti
         return Some(path);
     }
     let mut bytes = Vec::new();
-    let read = std::fs::File::open(&path).and_then(|file| {
+    let read = session::open_regular_file(&path).is_ok_and(|(file, _)| {
         file.take(HEADER_MAX_BYTES + 1)
             .read_to_end(&mut bytes)
-            .map(|_| ())
+            .is_ok()
     });
-    if read.is_err() {
+    if !read {
         findings.push(DoctorFinding::warn(
             "latest session",
             "header is unreadable",
@@ -23353,6 +23479,9 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
             }
             agent.invalidate_background("clear");
             agent.history.clear();
+            if let Ok(mut cache) = agent.read_cache.lock() {
+                cache.clear();
+            }
             agent.clear_pending_login();
             let _ = writeln!(w, "cleared {n} messages");
         }
@@ -23756,6 +23885,10 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
                 let provider = bits.next();
                 let key = bits.next().map(str::trim).filter(|s| !s.is_empty());
                 match login_provider(provider, key, false).map(|login| {
+                    if login.cancelled {
+                        agent.clear_pending_login();
+                        return login.message;
+                    }
                     let awaiting = login.awaiting_credentials;
                     let provider_id = login.provider_id.clone();
                     if awaiting {
@@ -23770,7 +23903,6 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
                                     agent.provider_status_line()
                                 )
                             } else {
-                                let _ = cancel_pending_oauth_login();
                                 agent.clear_pending_login();
                                 format!(
                                     "{}\nactive -> {}",
@@ -25992,10 +26124,13 @@ fn main() -> Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(image::WORKER_ARG)) {
         std::process::exit(image::worker_main());
     }
+    let Some(opts) = sync_cli_dispatch()? else {
+        return Ok(());
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(agent_main());
+    let result = runtime.block_on(agent_main(opts));
     if let Some(exit) = result
         .as_ref()
         .err()
@@ -26013,7 +26148,7 @@ fn exit_terminal_runtime(runtime: tokio::runtime::Runtime, code: i32) -> ! {
     std::process::exit(code);
 }
 
-async fn agent_main() -> Result<()> {
+fn sync_cli_dispatch() -> Result<Option<CliOptions>> {
     load_user_dotenv();
     fixup_path();
 
@@ -26035,11 +26170,11 @@ async fn agent_main() -> Result<()> {
         {
             io::stdout().write_all(&value)?;
         }
-        return Ok(());
+        return Ok(None);
     }
     if argv.iter().any(|a| a == "-V" || a == "--version") {
         println!("dext {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+        return Ok(None);
     }
     if argv.first().is_some_and(|a| a == "pack" || a == "packs") {
         let root = std::env::current_dir()
@@ -26074,7 +26209,7 @@ async fn agent_main() -> Result<()> {
                 } else {
                     println!("{}", packs::render_pack_listing_opts(&root, verbose));
                 }
-                return Ok(());
+                return Ok(None);
             }
             "inspect" | "info" | "show" => {
                 let Some(selector) = argv.get(sub_idx + 1) else {
@@ -26083,7 +26218,7 @@ async fn agent_main() -> Result<()> {
                     std::process::exit(2);
                 };
                 println!("{}", packs::render_pack_inspect(&root, selector)?);
-                return Ok(());
+                return Ok(None);
             }
             "create" | "new" => {
                 let Some(selector) = argv.get(sub_idx + 1) else {
@@ -26095,7 +26230,7 @@ async fn agent_main() -> Result<()> {
                 let path = packs::create_pack_from(&root, selector, project, source.as_deref())?;
                 println!("created pack: {}", path.display());
                 println!("next: edit {}/PACK.md", path.display());
-                return Ok(());
+                return Ok(None);
             }
             "run" | "use" | "start" => {
                 if argv.len() < sub_idx + 3 {
@@ -26130,7 +26265,7 @@ async fn agent_main() -> Result<()> {
             "{}",
             shelves::render_registry_listing(&shelves::ShelfRegistry::discover(&root))
         );
-        return Ok(());
+        return Ok(None);
     }
 
     if let Some(code) = handle_auth_cli(&argv)? {
@@ -26256,9 +26391,9 @@ async fn agent_main() -> Result<()> {
         println!(
             "env:   DEXT_PROVIDER, DEXT_PROFILE, DEXT_MODEL, DEXT_MODEL_<PROVIDER>, DEXT_MODEL_FORCE=1, DEXT_BASE_URL, DEXT_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, CHATGPT_ACCESS_TOKEN, ZAI_API_KEY, ANTHROPIC_BASE_URL, OPENAI_BASE_URL, DEXT_SYSTEM, DEXT_EXTERNAL_TIMEOUT_SECS, DEXT_BASH_TIMEOUT_SECS, DEXT_HOOK_TIMEOUT_SECS, DEXT_SESSIONS_DIR, DEXT_LOGS_DIR, DEXT_LOG_ARCHIVES (0-16 rotated archives of latest.log; default 0 keeps truncation-only), DEXT_APPROVAL=ask|auto-read|auto-write|never|always, DEXT_TRUST=1 as an alias for approval=always, DEXT_PRIVACY=0 to disable output redaction or DEXT_PRIVACY=strict to block sensitive-looking native read paths, DEXT_INHERIT_TOOL_CREDENTIALS=1 to explicitly pass provider API credentials to tool subprocesses, DEXT_NO_TUI=1, DEXT_THINKING_EFFORT=off|minimal|low|medium|high|xhigh|max, DEXT_REASONING_MODE=standard|pro, DEXT_CONTEXT_MODE=standard|frugal, DEXT_BACKGROUND_COMPACT=0|1 (startup default; default 1, saved session and CLI override it), DEXT_TOOLSET=default|full, DEXT_TOOL_PROFILE=lean|full, DEXT_MUTATION_PREVIEW=off|simple|git, DEXT_BUDGET_CAP, DEXT_SANDBOX_PROFILE, DEXT_SHELVES_DIR"
         );
-        return Ok(());
+        return Ok(None);
     }
-    let opts = parse_cli_options(argv.clone())?;
+    let opts = parse_cli_options(argv)?;
     if opts.fork_to.is_some() {
         let result = keep_session_fork(&opts)?;
         if opts.output.is_json() {
@@ -26271,8 +26406,12 @@ async fn agent_main() -> Result<()> {
                 result["at"]
             );
         }
-        return Ok(());
+        return Ok(None);
     }
+    Ok(Some(opts))
+}
+
+async fn agent_main(opts: CliOptions) -> Result<()> {
     let sandbox_profile =
         resolve_sandbox_profile_from_env(opts.sandbox_profile).map_err(anyhow::Error::msg)?;
     if opts.eval {
@@ -26523,6 +26662,7 @@ async fn agent_main() -> Result<()> {
     tokio::spawn(async move {
         loop {
             if tokio::signal::ctrl_c().await.is_ok() {
+                provider::interrupt_active_oauth_login();
                 if interrupt.swap(true, Ordering::SeqCst) {
                     eprintln!("\n[^C again — exiting]");
                     release_registered_locks();
@@ -26782,11 +26922,13 @@ async fn agent_main() -> Result<()> {
         if let Some(parsed) = parse_compact_slash(&input) {
             match parsed {
                 Ok(CompactSlash::RunNow) => {
+                    agent.interrupt.store(false, Ordering::SeqCst);
                     if let Err(e) = agent.compact().await {
                         agent
                             .sink
                             .emit(AgentEvent::Error(format!("[compact error] {e:#}")));
                     }
+                    agent.interrupt.store(false, Ordering::SeqCst);
                 }
                 Ok(CompactSlash::Status) => {
                     let current = agent.compact_threshold_chars();
@@ -26866,6 +27008,7 @@ async fn agent_main() -> Result<()> {
                         .emit(AgentEvent::Error(format!("[pack error] {e:#}")));
                 }
                 agent_busy_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                agent.interrupt.store(false, Ordering::SeqCst);
                 autosave_latest(&mut agent);
                 continue;
             }
@@ -26898,6 +27041,7 @@ async fn agent_main() -> Result<()> {
         agent_busy_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         let chat_result = agent.chat(input).await;
         agent_busy_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        agent.interrupt.store(false, Ordering::SeqCst);
 
         if let Err(e) = chat_result {
             agent

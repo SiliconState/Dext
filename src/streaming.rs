@@ -9,6 +9,7 @@ pub(crate) use crate::sse::{SseDecoder, SseFrame};
 
 const TOOL_ARGUMENT_BUFFER_CAP: usize = 256_000;
 const REASONING_BUFFER_CAP: usize = 4 * 1024 * 1024;
+const RESPONSE_PART_LIMIT: usize = 1024;
 const TEXT_BUFFER_CAP: usize = crate::PROVIDER_JSON_BODY_CAP;
 // High-effort Messages signatures can exceed 256 KiB in a single event.
 const OPAQUE_REASONING_CAP: usize = crate::PROVIDER_JSON_BODY_CAP;
@@ -101,8 +102,8 @@ struct ChatGptState {
     reasoning: String,
     reasoning_raw_bytes: usize,
     reasoning_summary: ReasoningSummary,
-    text_in_progress: bool,
-    reasoning_in_progress: bool,
+    text_parts: ResponseParts,
+    reasoning_parts: ResponseParts,
     reasoning_items: BTreeMap<String, Value>,
     reasoning_item_order: Vec<String>,
     reasoning_item_bytes: usize,
@@ -113,6 +114,130 @@ struct ChatGptState {
     unknown_events: usize,
     completed: bool,
     response_reconciled: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct ResponsePartKey {
+    item: Option<String>,
+    output: Option<usize>,
+    part: Option<usize>,
+    summary: bool,
+}
+
+impl ResponsePartKey {
+    fn read(
+        contract: RequestContract,
+        event: &str,
+        data: &serde_json::Map<String, Value>,
+    ) -> Result<Self> {
+        let item = optional_string(contract, event, data.get("item_id"), "item_id")?;
+        if item
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.len() > 512)
+        {
+            return Err(protocol_error(contract, event, "invalid text part item_id"));
+        }
+        let summary = event.starts_with("response.reasoning_summary_text.");
+        let position = |key| {
+            data.get(key)
+                .filter(|value| !value.is_null())
+                .map(|value| index(contract, event, value, key))
+                .transpose()
+        };
+        let output = position("output_index")?;
+        // An item ID is stable even when a provider omits its redundant output index.
+        let output = if item.is_some() { None } else { output };
+        Ok(Self {
+            item,
+            output,
+            part: position(if summary {
+                "summary_index"
+            } else {
+                "content_index"
+            })?,
+            summary,
+        })
+    }
+
+    fn identified(&self) -> bool {
+        self.item.is_some() || self.output.is_some() || self.part.is_some()
+    }
+}
+
+#[derive(Default)]
+struct ResponseParts {
+    active: BTreeMap<ResponsePartKey, String>,
+    completed: BTreeSet<ResponsePartKey>,
+}
+
+impl ResponseParts {
+    fn check_limit(
+        &self,
+        contract: RequestContract,
+        event: &str,
+        key: &ResponsePartKey,
+    ) -> Result<()> {
+        if self.active.len() + self.completed.len() >= RESPONSE_PART_LIMIT
+            && !self.active.contains_key(key)
+        {
+            return Err(protocol_error(contract, event, "too many text parts"));
+        }
+        Ok(())
+    }
+
+    fn delta(
+        &mut self,
+        contract: RequestContract,
+        event: &str,
+        key: ResponsePartKey,
+        delta: &str,
+    ) -> Result<()> {
+        if self.completed.contains(&key) {
+            return Err(protocol_error(
+                contract,
+                event,
+                "delta arrived after text part completion",
+            ));
+        }
+        if delta.is_empty() {
+            return Ok(());
+        }
+        self.check_limit(contract, event, &key)?;
+        self.active.entry(key).or_default().push_str(delta);
+        Ok(())
+    }
+
+    fn finish<'a>(
+        &mut self,
+        contract: RequestContract,
+        event: &str,
+        key: ResponsePartKey,
+        text: Option<&'a str>,
+    ) -> Result<&'a str> {
+        if self.completed.contains(&key) {
+            return Ok("");
+        }
+        self.check_limit(contract, event, &key)?;
+        let identified = key.identified();
+        let fragment = match (self.active.remove(&key), text) {
+            (Some(streamed), Some(text)) if identified => {
+                text.strip_prefix(&streamed).ok_or_else(|| {
+                    protocol_error(
+                        contract,
+                        event,
+                        "final text part conflicts with streamed text",
+                    )
+                })?
+            }
+            (Some(_), _) => "",
+            (None, Some(text)) => text,
+            (None, None) => return Err(protocol_error(contract, event, "missing text")),
+        };
+        if identified {
+            self.completed.insert(key);
+        }
+        Ok(fragment)
+    }
 }
 
 impl ChatGptState {
@@ -1060,7 +1185,7 @@ fn parse_openai_frame(
                 state.text.push_str(content);
                 updates.push(StreamUpdate::TextDelta(content.to_string()));
             }
-            if let Some(tool_calls) = delta.get("tool_calls") {
+            if let Some(tool_calls) = delta.get("tool_calls").filter(|v| !v.is_null()) {
                 for tool_call in array(contract, "chunk", tool_calls, "delta.tool_calls")? {
                     let tool_call = object(contract, "chunk", tool_call, "tool call")?;
                     let idx = index(
@@ -1072,15 +1197,22 @@ fn parse_openai_frame(
                         "tool call index",
                     )?;
                     let entry = state.tool_calls.entry(idx).or_default();
-                    if let Some(id) = tool_call.get("id") {
-                        entry.id = string(contract, "chunk", id, "tool call id")?.to_string();
+                    if let Some(id) =
+                        optional_string(contract, "chunk", tool_call.get("id"), "tool call id")?
+                            .filter(|id| !id.is_empty())
+                    {
+                        entry.id = id;
                     }
-                    if let Some(function) = tool_call.get("function") {
+                    if let Some(function) = tool_call.get("function").filter(|v| !v.is_null()) {
                         let function = object(contract, "chunk", function, "tool call function")?;
-                        if let Some(name) = function.get("name") {
-                            entry.name = string(contract, "chunk", name, "tool name")?.to_string();
+                        if let Some(name) =
+                            optional_string(contract, "chunk", function.get("name"), "tool name")?
+                                .filter(|name| !name.is_empty())
+                        {
+                            entry.name = name;
                         }
-                        if let Some(arguments) = function.get("arguments") {
+                        if let Some(arguments) = function.get("arguments").filter(|v| !v.is_null())
+                        {
                             let arguments = string(contract, "chunk", arguments, "tool arguments")?;
                             append_capped(
                                 contract,
@@ -1248,81 +1380,72 @@ fn parse_chatgpt_frame(
                 detail
             ));
         }
-        "response.output_text.delta" => {
-            let delta = string(
-                contract,
-                event,
-                data_object
-                    .get("delta")
-                    .ok_or_else(|| protocol_error(contract, event, "missing delta"))?,
-                "delta",
-            )?;
-            let mut total = state.text.len();
-            charge_buffer(
-                contract,
-                event,
-                "text",
-                &mut total,
-                delta.len(),
-                TEXT_BUFFER_CAP,
-            )?;
-            state.text.push_str(delta);
-            state.text_in_progress = true;
-            updates.push(StreamUpdate::TextDelta(delta.to_string()));
-        }
-        "response.output_text.done" => {
-            if state.text.is_empty() {
-                let text = string(
+        "response.output_text.delta"
+        | "response.reasoning_summary_text.delta"
+        | "response.reasoning_text.delta"
+        | "response.output_text.done"
+        | "response.reasoning_summary_text.done"
+        | "response.reasoning_text.done" => {
+            let key = ResponsePartKey::read(contract, event, data_object)?;
+            let is_text = event.starts_with("response.output_text.");
+            let parts = if is_text {
+                &mut state.text_parts
+            } else {
+                &mut state.reasoning_parts
+            };
+            let delta = if event.ends_with(".done") {
+                let text = data_object
+                    .get("text")
+                    .map(|value| string(contract, event, value, "text"))
+                    .transpose()?;
+                parts.finish(contract, event, key, text)?
+            } else {
+                let delta = string(
                     contract,
                     event,
                     data_object
-                        .get("text")
-                        .ok_or_else(|| protocol_error(contract, event, "missing text"))?,
-                    "text",
+                        .get("delta")
+                        .ok_or_else(|| protocol_error(contract, event, "missing delta"))?,
+                    "delta",
                 )?;
-                let mut total = state.text.len();
+                // Charge the part's bytes before retaining another copy for reconciliation.
+                let mut total = if is_text {
+                    state.text.len()
+                } else {
+                    state.reasoning_raw_bytes
+                };
                 charge_buffer(
                     contract,
                     event,
-                    "text",
+                    "text part",
                     &mut total,
-                    text.len(),
-                    TEXT_BUFFER_CAP,
+                    delta.len(),
+                    if is_text {
+                        TEXT_BUFFER_CAP
+                    } else {
+                        REASONING_BUFFER_CAP
+                    },
                 )?;
-                state.text.push_str(text);
-                updates.push(StreamUpdate::TextDelta(text.to_string()));
-            } else if let Some(text) = data_object.get("text") {
-                string(contract, event, text, "text")?;
+                parts.delta(contract, event, key, delta)?;
+                delta
+            };
+            if !delta.is_empty() {
+                if is_text {
+                    let mut total = state.text.len();
+                    charge_buffer(
+                        contract,
+                        event,
+                        "text",
+                        &mut total,
+                        delta.len(),
+                        TEXT_BUFFER_CAP,
+                    )?;
+                    state.text.push_str(delta);
+                    updates.push(StreamUpdate::TextDelta(delta.to_string()));
+                } else {
+                    state.push_reasoning(contract, event, delta, &mut updates)?;
+                }
             }
-            state.text_in_progress = false;
-        }
-        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-            let delta = string(
-                contract,
-                event,
-                data_object
-                    .get("delta")
-                    .ok_or_else(|| protocol_error(contract, event, "missing delta"))?,
-                "delta",
-            )?;
-            state.push_reasoning(contract, event, delta, &mut updates)?;
-            state.reasoning_in_progress = true;
-        }
-        "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
-            if state.reasoning_raw_bytes == 0 {
-                let text = string(
-                    contract,
-                    event,
-                    data_object
-                        .get("text")
-                        .ok_or_else(|| protocol_error(contract, event, "missing text"))?,
-                    "text",
-                )?;
-                state.push_reasoning(contract, event, text, &mut updates)?;
-            } else if let Some(text) = data_object.get("text") {
-                string(contract, event, text, "text")?;
-            }
-            state.reasoning_in_progress = false;
         }
         "response.output_item.added" => {
             let item = data_object
@@ -1574,6 +1697,7 @@ fn parse_chatgpt_frame(
                 .get("output")
                 .map(|outputs| array(contract, event, outputs, "response.output"))
                 .transpose()?;
+            let mut terminal_text = None;
             if !response_incomplete && let Some(outputs) = terminal_outputs {
                 for output in outputs {
                     let output = object(contract, event, output, "response output item")?;
@@ -1585,6 +1709,15 @@ fn parse_chatgpt_frame(
                         })?,
                         "output item type",
                     )?;
+                    if output_type == "message" {
+                        collect_terminal_response_text(
+                            contract,
+                            event,
+                            output,
+                            &mut terminal_text,
+                        )?;
+                        continue;
+                    }
                     if output_type == "reasoning" && contract == RequestContract::OpenAiResponses {
                         terminal_reasoning_items.push(output);
                         continue;
@@ -1696,20 +1829,20 @@ fn parse_chatgpt_frame(
                     state.reasoning_item_order.clear();
                     state.reasoning_item_bytes = 0;
                 }
-                if state.text_in_progress
+                if !state.text_parts.active.is_empty()
                     || (discard_all_response_content && !state.text.is_empty())
                 {
                     state.text.clear();
-                    state.text_in_progress = false;
+                    state.text_parts.active.clear();
                     updates.push(StreamUpdate::TextPreviewDiscarded);
                 }
-                let discard_thinking_preview = state.reasoning_in_progress
+                let discard_thinking_preview = !state.reasoning_parts.active.is_empty()
                     || (discard_all_response_content && state.reasoning_raw_bytes != 0);
                 if discard_thinking_preview {
                     state.reasoning.clear();
                     state.reasoning_raw_bytes = 0;
                     state.reasoning_summary = ReasoningSummary::default();
-                    state.reasoning_in_progress = false;
+                    state.reasoning_parts.active.clear();
                     updates.push(StreamUpdate::ThinkingBlockComplete(String::new()));
                     updates.push(StreamUpdate::ThinkingPreviewDiscarded);
                 }
@@ -1730,12 +1863,67 @@ fn parse_chatgpt_frame(
                 ));
             }
             capture_openai_reasoning_items(contract, event, state, terminal_reasoning_items)?;
+            if let Some(text) = terminal_text {
+                // Only a validated successful terminal can replace interleaved preview text.
+                if let Some(tail) = text.strip_prefix(&state.text) {
+                    if !tail.is_empty() {
+                        updates.push(StreamUpdate::TextDelta(tail.to_string()));
+                    }
+                } else {
+                    updates.push(StreamUpdate::TextPreviewDiscarded);
+                    if !text.is_empty() {
+                        updates.push(StreamUpdate::TextDelta(text.clone()));
+                    }
+                }
+                state.text = text;
+            }
             state.completed = true;
             state.response_reconciled = true;
         }
         _ => state.unknown_events = state.unknown_events.saturating_add(1),
     }
     Ok(updates)
+}
+
+fn collect_terminal_response_text(
+    contract: RequestContract,
+    event: &str,
+    output: &serde_json::Map<String, Value>,
+    text: &mut Option<String>,
+) -> Result<()> {
+    if optional_string(contract, event, output.get("role"), "message.role")?
+        .is_some_and(|role| role != "assistant")
+    {
+        return Ok(());
+    }
+    let Some(content) = output.get("content").filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    for part in array(contract, event, content, "message.content")? {
+        let part = object(contract, event, part, "message content part")?;
+        if part.get("type").and_then(Value::as_str) != Some("output_text") {
+            continue;
+        }
+        let fragment = string(
+            contract,
+            event,
+            part.get("text")
+                .ok_or_else(|| protocol_error(contract, event, "missing output_text.text"))?,
+            "output_text.text",
+        )?;
+        let text = text.get_or_insert_with(String::new);
+        let mut total = text.len();
+        charge_buffer(
+            contract,
+            event,
+            "text",
+            &mut total,
+            fragment.len(),
+            TEXT_BUFFER_CAP,
+        )?;
+        text.push_str(fragment);
+    }
+    Ok(())
 }
 
 fn capture_openai_reasoning_items<'a>(
@@ -1893,6 +2081,166 @@ fn finish_chatgpt(contract: RequestContract, mut state: ChatGptState) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_completion_preserves_tool_identity_across_placeholder_deltas() {
+        let mut parser = ProviderStreamParser::new(RequestContract::OpenAiChatCompletions, false);
+        for data in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_file","arguments":"{"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":null}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":null,"function":{"name":null,"arguments":null}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"","arguments":"}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ] {
+            parser
+                .push_frame(SseFrame {
+                    event: None,
+                    data: Some(data.to_string()),
+                })
+                .unwrap();
+        }
+        let parsed = parser.finish().unwrap();
+        assert!(
+            matches!(&parsed.blocks[..], [Block::ToolUse { id, name, input }] if id == "call_1" && name == "read_file" && *input == serde_json::json!({}))
+        );
+    }
+
+    #[test]
+    fn responses_emits_done_only_text_after_a_streamed_part() {
+        let mut parser = ProviderStreamParser::new(RequestContract::OpenAiResponses, false);
+        for (event, data) in [
+            (
+                "response.output_text.delta",
+                r#"{"type":"response.output_text.delta","delta":"first"}"#,
+            ),
+            (
+                "response.output_text.done",
+                r#"{"type":"response.output_text.done","text":"first"}"#,
+            ),
+            (
+                "response.output_text.done",
+                r#"{"type":"response.output_text.done","text":" second"}"#,
+            ),
+            (
+                "response.completed",
+                r#"{"type":"response.completed","response":{"output":[]}}"#,
+            ),
+        ] {
+            parser
+                .push_frame(SseFrame {
+                    event: Some(event.to_string()),
+                    data: Some(data.to_string()),
+                })
+                .unwrap();
+        }
+        let parsed = parser.finish().unwrap();
+        assert!(matches!(&parsed.blocks[..], [Block::Text { text }] if text == "first second"));
+    }
+
+    #[test]
+    fn responses_tracks_interleaved_parts_and_ignores_repeated_completion() {
+        let mut parser = ProviderStreamParser::new(RequestContract::OpenAiResponses, false);
+        let mut push = |data: Value| {
+            parser
+                .push_frame(SseFrame {
+                    event: None,
+                    data: Some(data.to_string()),
+                })
+                .unwrap()
+        };
+        assert!(push(serde_json::json!({"type":"response.output_text.delta", "item_id":"a", "content_index":0, "delta":""})).is_empty());
+        push(
+            serde_json::json!({"type":"response.output_text.delta", "item_id":"a", "output_index":0, "content_index":0, "delta":"A"}),
+        );
+        let b = serde_json::json!({"type":"response.output_text.done", "item_id":"a", "content_index":1, "text":"B"});
+        assert_eq!(push(b.clone()), [StreamUpdate::TextDelta("B".to_string())]);
+        assert!(push(b).is_empty());
+        assert!(push(serde_json::json!({"type":"response.output_text.done", "item_id":"a", "content_index":0, "text":"A"})).is_empty());
+        push(
+            serde_json::json!({"type":"response.output_text.delta", "item_id":"b", "content_index":0, "delta":""}),
+        );
+        assert_eq!(
+            push(
+                serde_json::json!({"type":"response.output_text.done", "item_id":"b", "content_index":0, "text":"C"})
+            ),
+            [StreamUpdate::TextDelta("C".to_string())]
+        );
+        push(serde_json::json!({"type":"response.completed", "response":{"output":[]}}));
+        assert!(
+            matches!(&parser.finish().unwrap().blocks[..], [Block::Text { text }] if text == "ABC")
+        );
+    }
+
+    #[test]
+    fn responses_successful_terminal_restores_authoritative_text_order() {
+        use serde_json::json;
+
+        for contract in [
+            RequestContract::OpenAiResponses,
+            RequestContract::ChatGptResponses,
+        ] {
+            for (preview, expected) in [
+                (None, vec![StreamUpdate::TextDelta("A1B".into())]),
+                (Some("A1"), vec![StreamUpdate::TextDelta("B".into())]),
+                (Some("A1B"), vec![]),
+                (
+                    Some("AB1"),
+                    vec![
+                        StreamUpdate::TextPreviewDiscarded,
+                        StreamUpdate::TextDelta("A1B".into()),
+                    ],
+                ),
+            ] {
+                let mut parser = ProviderStreamParser::new(contract, false);
+                let mut push = |data: Value| {
+                    parser
+                        .push_frame(SseFrame {
+                            event: None,
+                            data: Some(data.to_string()),
+                        })
+                        .unwrap()
+                };
+                if let Some(preview) = preview {
+                    if preview == "AB1" {
+                        for (id, output_index, delta) in
+                            [("a", 0, "A"), ("b", 1, "B"), ("a", 0, "1")]
+                        {
+                            push(
+                                json!({"type":"response.output_text.delta", "item_id":id, "output_index":output_index, "content_index":0, "delta":delta}),
+                            );
+                        }
+                    } else {
+                        push(json!({"type":"response.output_text.delta", "delta":preview}));
+                    }
+                }
+                let updates = push(json!({"type":"response.completed", "response":{"output":[
+                    {"type":"message", "id":"a", "role":"assistant", "content":[{"type":"output_text", "text":"A1"}]},
+                    {"type":"message", "id":"echo", "role":"user", "content":[{"type":"output_text", "text":"not assistant text"}]},
+                    {"type":"message", "id":"b", "role":"assistant", "content":[{"type":"output_text", "text":"B"}]}
+                ]}}));
+                assert_eq!(updates, expected, "{contract:?}: {preview:?}");
+                assert!(
+                    matches!(&parser.finish().unwrap().blocks[..], [Block::Text { text }] if text == "A1B")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn responses_incomplete_terminal_does_not_restore_snapshot_text() {
+        for reason in ["content_filter", "max_output_tokens"] {
+            let mut parser = ProviderStreamParser::new(RequestContract::OpenAiResponses, false);
+            let updates = parser.push_frame(SseFrame {
+                event: None,
+                data: Some(serde_json::json!({"type":"response.incomplete", "response":{
+                    "status":"incomplete", "incomplete_details":{"reason":reason}, "output":[
+                        {"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"untrusted terminal text"}]}
+                    ]
+                }}).to_string()),
+            }).unwrap();
+            assert!(updates.is_empty());
+            assert!(parser.finish().unwrap().blocks.is_empty());
+        }
+    }
 
     #[test]
     fn reasoning_accumulation_uses_one_uniform_cap() {

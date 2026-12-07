@@ -201,6 +201,41 @@ fn canonicalize_write_path(
     }
 }
 
+pub(crate) fn open_regular_file(path: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+    if !regular_session_metadata(&std::fs::symlink_metadata(path)?) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    open_checked_regular_file(path)
+}
+
+fn open_checked_regular_file(path: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !regular_session_metadata(&metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok((file, metadata))
+}
+
 fn read_file_bytes_with_limit(
     path: &Path,
     max_bytes: usize,
@@ -220,22 +255,8 @@ fn read_file_bytes_with_limit(
             path.display()
         ));
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = options.open(path).map_err(|error| format!("{error}"))?;
-    let opened = file.metadata().map_err(|error| format!("{error}"))?;
-    if !regular_session_metadata(&opened) || opened.len() > max_bytes as u64 {
+    let (mut file, opened) = open_checked_regular_file(path).map_err(|error| error.to_string())?;
+    if opened.len() > max_bytes as u64 {
         return Err(format!(
             "{} changed or exceeds the {label} {max_bytes} byte limit (input limit)",
             path.display()
@@ -389,6 +410,9 @@ pub(crate) fn latest_session_path(root: &Path) -> PathBuf {
         .map(|time| (time, legacy.clone()));
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
             let path = entry.path().join(&leaf);
             consider_latest_session(&mut newest, &path, session_file_modified(&path).flatten());
         }
@@ -1257,33 +1281,18 @@ pub(crate) struct SessionRecord {
     pub(crate) path: PathBuf,
 }
 
-pub(crate) fn list_session_records_for_dir(dir: &Path) -> Result<Vec<SessionRecord>> {
-    if !dir.exists() {
-        return Ok(vec![]);
+pub(crate) fn named_session_record(path: PathBuf) -> Option<SessionRecord> {
+    if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+        return None;
     }
-    let mut records: Vec<SessionRecord> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let path = e.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-                return None;
-            }
-            let name = path.file_stem()?.to_str()?;
-            if name == LATEST_SESSION_NAME {
-                return None;
-            }
-            Some(SessionRecord {
-                name: name.to_string(),
-                path,
-            })
-        })
-        .collect();
-    records.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(records)
-}
-
-pub(crate) fn list_session_records_for_root(root: &Path) -> Result<Vec<SessionRecord>> {
-    list_session_records_for_dir(&named_sessions_dir_for_root(root))
+    let name = path.file_stem()?.to_str()?;
+    if name == LATEST_SESSION_NAME || session_file_modified(&path).is_none() {
+        return None;
+    }
+    Some(SessionRecord {
+        name: name.to_string(),
+        path,
+    })
 }
 
 pub(crate) fn render_limited_csv(
@@ -1349,29 +1358,13 @@ fn regular_session_metadata(meta: &std::fs::Metadata) -> bool {
 }
 
 pub(crate) fn open_session_file(path: &Path) -> Result<std::fs::File> {
-    let opening = || format!("opening session {}", path.display());
-    if !regular_session_metadata(&std::fs::symlink_metadata(path).with_context(opening)?) {
-        anyhow::bail!("session path is not a regular file: {}", path.display());
+    match open_regular_file(path) {
+        Ok((file, _)) => Ok(file),
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+            anyhow::bail!("session path is not a regular file: {}", path.display());
+        }
+        Err(error) => Err(error).with_context(|| format!("opening session {}", path.display())),
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // A candidate may have been replaced by a FIFO since discovery.
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(path).with_context(opening)?;
-    if !regular_session_metadata(&file.metadata().with_context(opening)?) {
-        anyhow::bail!("session path is not a regular file: {}", path.display());
-    }
-    Ok(file)
 }
 
 pub(crate) fn read_session_header_line<R: io::BufRead>(

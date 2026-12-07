@@ -109,30 +109,74 @@ pub(crate) struct SummaryAccounting {
     pub(crate) retries: Vec<(u32, u64, String)>,
 }
 
+struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
+}
+
 pub(crate) struct SummaryWorker {
     pub(crate) task: tokio::task::JoinHandle<Result<String>>,
-    pub(crate) cancel: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<tokio::sync::Notify>,
+    done: Arc<tokio::sync::Notify>,
     pub(crate) accounting: Arc<Mutex<SummaryAccounting>>,
     pub(crate) started: Instant,
 }
 
 impl Drop for SummaryWorker {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::SeqCst);
+        self.request_cancel();
         self.task.abort();
     }
 }
 
 impl SummaryWorker {
+    pub(crate) fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        self.cancel_notify.notify_waiters();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancellation_requested(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        future: impl std::future::Future<Output = Result<String>> + Send + 'static,
+        accounting: SummaryAccounting,
+    ) -> Self {
+        let done = Arc::new(tokio::sync::Notify::new());
+        let guard = NotifyOnDrop(done.clone());
+        Self {
+            task: tokio::spawn(async move {
+                let _guard = guard;
+                future.await
+            }),
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(tokio::sync::Notify::new()),
+            done,
+            accounting: Arc::new(Mutex::new(accounting)),
+            started: Instant::now(),
+        }
+    }
+
     pub(crate) fn spawn(request: SummaryRequest, deadline: Option<Duration>) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
+        let done = Arc::new(tokio::sync::Notify::new());
         let accounting = Arc::new(Mutex::new(SummaryAccounting::default()));
         let stop = cancel.clone();
+        let stop_notify = cancel_notify.clone();
+        let done_guard = NotifyOnDrop(done.clone());
         let counts = accounting.clone();
         let task = tokio::spawn(async move {
+            let _done_guard = done_guard;
             let compute = request.compute(&counts);
             tokio::pin!(compute);
-            let mut tick = tokio::time::interval(Duration::from_millis(25));
             let timeout = async {
                 match deadline {
                     Some(deadline) => tokio::time::sleep(deadline).await,
@@ -141,23 +185,27 @@ impl SummaryWorker {
             };
             tokio::pin!(timeout);
             loop {
+                let notified = stop_notify.notified();
                 if stop.load(Ordering::SeqCst) {
                     counts.lock().unwrap_or_else(|e| e.into_inner()).unknown = true;
                     bail!("summary cancelled");
                 }
                 tokio::select! {
-                    result = &mut compute => return result,
+                    biased;
+                    _ = notified => continue,
                     _ = &mut timeout => {
                         counts.lock().unwrap_or_else(|e| e.into_inner()).unknown = true;
                         bail!("summary deadline exceeded");
                     }
-                    _ = tick.tick() => {}
+                    result = &mut compute => return result,
                 }
             }
         });
         Self {
             task,
             cancel,
+            cancel_notify,
+            done,
             accounting,
             started: Instant::now(),
         }
@@ -535,7 +583,7 @@ impl Agent {
         self.background.history_epoch = self.background.history_epoch.wrapping_add(1);
         self.background.config_epoch = self.background.config_epoch.wrapping_add(1);
         if let Some(mut job) = self.background.job.take() {
-            job.worker.cancel.store(true, Ordering::SeqCst);
+            job.worker.request_cancel();
             job.worker.task.abort();
             if !job.terminal_emitted {
                 self.background_event(&job, "cancelled", reason, 0, None);
@@ -563,7 +611,7 @@ impl Agent {
 
     pub(crate) async fn settle_background(&mut self, reason: &str) {
         if let Some(mut job) = self.background.job.take() {
-            job.worker.cancel.store(true, Ordering::SeqCst);
+            job.worker.request_cancel();
             if tokio::time::timeout(std::time::Duration::from_millis(100), &mut job.worker.task)
                 .await
                 .is_err()
@@ -583,8 +631,16 @@ impl Agent {
             std::future::pending::<()>().await;
             return;
         };
-        while !job.worker.task.is_finished() && !self.interrupt.load(Ordering::SeqCst) {
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        loop {
+            let done = job.worker.done.notified();
+            if job.worker.task.is_finished() || self.interrupt.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = done => return,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
         }
     }
 
@@ -604,8 +660,13 @@ impl Agent {
         let Some(mut job) = self.background.job.take() else {
             return false;
         };
-        if self.interrupt.load(Ordering::SeqCst) || !self.background_eligible(&job) {
-            job.worker.cancel.store(true, Ordering::SeqCst);
+        let interrupted = self.interrupt.load(Ordering::SeqCst);
+        if interrupted || !self.background_eligible(&job) {
+            // Consume the idle interrupt before yielding. A later interrupt must not be cleared here.
+            if !wait && interrupted {
+                self.interrupt.store(false, Ordering::SeqCst);
+            }
+            job.worker.request_cancel();
             let _ =
                 tokio::time::timeout(std::time::Duration::from_millis(100), &mut job.worker.task)
                     .await;
@@ -633,7 +694,7 @@ impl Agent {
         tokio::pin!(deadline);
         let result = loop {
             if self.interrupt.load(Ordering::SeqCst) {
-                job.worker.cancel.store(true, Ordering::SeqCst);
+                job.worker.request_cancel();
                 if tokio::time::timeout(std::time::Duration::from_millis(100), &mut job.worker.task)
                     .await
                     .is_err()

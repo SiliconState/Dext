@@ -1364,22 +1364,65 @@ pub(crate) fn parse_llama_context_window(value: &Value) -> Option<u64> {
     best.map(|(_, tokens)| tokens)
 }
 
-fn provider_blocking_http_client_builder() -> reqwest::blocking::ClientBuilder {
-    reqwest::blocking::Client::builder()
-        .no_gzip()
-        .no_brotli()
-        .http1_only()
+fn provider_async_http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().no_gzip().http1_only()
 }
 
-fn fetch_llama_context_window(client: &reqwest::blocking::Client, base_url: &str) -> Option<u64> {
-    for path in LLAMA_CONTEXT_DISCOVERY_PATHS {
-        let Ok(resp) = client.get(llama_endpoint_url(base_url, path)).send() else {
+fn run_provider_future<F, T>(future: F) -> Result<T>
+where
+    F: std::future::Future<Output = T> + Send,
+    T: Send,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        match handle.runtime_flavor() {
+            tokio::runtime::RuntimeFlavor::MultiThread => {
+                Ok(tokio::task::block_in_place(|| handle.block_on(future)))
+            }
+            _ => std::thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .context("build provider HTTP runtime")?;
+                        Ok(runtime.block_on(future))
+                    })
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("provider HTTP helper thread panicked"))?
+            }),
+        }
+    } else {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("build provider HTTP runtime")?;
+        Ok(runtime.block_on(future))
+    }
+}
+
+async fn fetch_llama_context_window(client: &reqwest::Client, base_url: &str) -> Option<u64> {
+    const LLAMA_CONTEXT_RESPONSE_MAX_BYTES: usize = 512 * 1024;
+    'endpoint: for path in LLAMA_CONTEXT_DISCOVERY_PATHS {
+        let Ok(mut resp) = client.get(llama_endpoint_url(base_url, path)).send().await else {
             continue;
         };
         if !resp.status().is_success() {
             continue;
         }
-        let Ok(json) = resp.json::<Value>() else {
+        let mut bytes = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk))
+                    if bytes.len().saturating_add(chunk.len())
+                        <= LLAMA_CONTEXT_RESPONSE_MAX_BYTES =>
+                {
+                    bytes.extend_from_slice(&chunk)
+                }
+                Ok(None) => break,
+                _ => continue 'endpoint,
+            }
+        }
+        let Ok(json) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
         if let Some(tokens) = parse_llama_context_window(&json) {
@@ -1413,18 +1456,14 @@ pub(crate) fn refresh_local_llama_context_window(
     }
 
     let base_url = base_url.to_string();
-    let tokens = std::thread::Builder::new()
-        .name("dext-local-context-probe".to_string())
-        .spawn(move || {
-            let client = provider_blocking_http_client_builder()
-                .timeout(LLAMA_CONTEXT_DISCOVERY_TIMEOUT)
-                .build()
-                .ok()?;
-            fetch_llama_context_window(&client, &base_url)
-        })
-        .ok()?
-        .join()
-        .ok()??;
+    let tokens = run_provider_future(async move {
+        let client = provider_async_http_client_builder()
+            .timeout(LLAMA_CONTEXT_DISCOVERY_TIMEOUT)
+            .build()
+            .ok()?;
+        fetch_llama_context_window(&client, &base_url).await
+    })
+    .ok()??;
     if let Ok(mut cache) = local_llama_cache().lock() {
         cache.insert(endpoint_key, tokens);
     }
@@ -2236,40 +2275,6 @@ fn normalize_auth_store(mut store: AuthStore) -> AuthStore {
     store
 }
 
-#[cfg(test)]
-#[test]
-fn auth_store_normalization_prefers_canonical_id_over_aliases() {
-    let normalized = normalize_auth_store(AuthStore {
-        version: AUTH_STORE_VERSION,
-        providers: HashMap::from([
-            (
-                "codex".to_string(),
-                StoredCredential::ApiKey {
-                    key: "alias-key".to_string(),
-                },
-            ),
-            (
-                "ChatGPT".to_string(),
-                StoredCredential::ApiKey {
-                    key: "canonical-key".to_string(),
-                },
-            ),
-            (
-                "openai-codex".to_string(),
-                StoredCredential::ApiKey {
-                    key: "second-alias-key".to_string(),
-                },
-            ),
-        ]),
-    });
-
-    assert_eq!(normalized.providers.len(), 1);
-    assert!(matches!(
-        normalized.providers.get("chatgpt"),
-        Some(StoredCredential::ApiKey { key }) if key == "canonical-key"
-    ));
-}
-
 fn auth_store_declared_version(raw: &Value) -> Result<Option<u32>> {
     if raw.get("providers").is_none() && raw.get("version").is_none() {
         return Ok(None);
@@ -2512,9 +2517,11 @@ pub(crate) fn save_auth_store(store: &AuthStore) -> Result<()> {
 }
 
 pub(crate) fn is_env_var_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    let mut chars = s.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
 pub(crate) fn command_secret_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
@@ -2548,12 +2555,17 @@ pub(crate) fn resolve_secret_reference(spec: &str) -> Option<String> {
         return secret;
     }
 
-    if is_env_var_token(trimmed)
-        && let Ok(v) = std::env::var(trimmed)
-    {
-        let val = v.trim().to_string();
-        if !val.is_empty() {
-            return Some(val);
+    if is_env_var_token(trimmed) {
+        if let Ok(v) = std::env::var(trimmed) {
+            let val = v.trim().to_string();
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+        // Treat explicit ENV_VAR_NAME references (containing '_') as missing
+        // rather than transmitting the variable name as a literal API key.
+        if trimmed.contains('_') {
+            return None;
         }
     }
 
@@ -3111,26 +3123,33 @@ impl ProviderRequestBody {
             });
         }
         // The Codex edge returns an upstream 503 for wire bodies over 1 MiB,
-        // including whitespace-only padding. Compress without changing JSON.
-        let check_size = |size: usize| {
-            if size > CHATGPT_REQUEST_WIRE_LIMIT {
-                anyhow::bail!(
-                    "ChatGPT request exceeds the {CHATGPT_REQUEST_WIRE_LIMIT}-byte wire limit even with gzip (JSON: {json_bytes} bytes). No request was sent. Use /compact or send fewer/smaller images; restarting or retrying the same history will not reduce its size."
-                );
+        // including whitespace-only padding. Compress without changing JSON;
+        // try fast compression first and fall back to default level 6 if a
+        // near-boundary body barely misses the wire cap.
+        let compress_with = |level: flate2::Compression| -> Result<Option<Vec<u8>>> {
+            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
+            for chunk in json.chunks(64 * 1024) {
+                interrupted()?;
+                encoder
+                    .write_all(chunk)
+                    .context("encoding ChatGPT request as gzip")?;
+                if encoder.get_ref().len() > CHATGPT_REQUEST_WIRE_LIMIT {
+                    return Ok(None);
+                }
             }
-            Ok(())
-        };
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        for chunk in json.chunks(64 * 1024) {
+            let bytes = encoder.finish().context("finishing ChatGPT request gzip")?;
             interrupted()?;
-            encoder
-                .write_all(chunk)
-                .context("encoding ChatGPT request as gzip")?;
-            check_size(encoder.get_ref().len())?;
-        }
-        let bytes = encoder.finish().context("finishing ChatGPT request gzip")?;
-        interrupted()?;
-        check_size(bytes.len())?;
+            Ok((bytes.len() <= CHATGPT_REQUEST_WIRE_LIMIT).then_some(bytes))
+        };
+        let bytes = match compress_with(flate2::Compression::fast())? {
+            Some(bytes) => bytes,
+            None => match compress_with(flate2::Compression::default())? {
+                Some(bytes) => bytes,
+                None => anyhow::bail!(
+                    "ChatGPT request exceeds the {CHATGPT_REQUEST_WIRE_LIMIT}-byte wire limit even with gzip (JSON: {json_bytes} bytes). No request was sent. Use /compact or send fewer/smaller images; restarting or retrying the same history will not reduce its size."
+                ),
+            },
+        };
         Ok(Self {
             bytes: bytes.into(),
             json_bytes,
@@ -4379,6 +4398,7 @@ pub(crate) struct LoginResult {
     pub(crate) message: String,
     pub(crate) provider_id: String,
     pub(crate) awaiting_credentials: bool,
+    pub(crate) cancelled: bool,
 }
 
 fn generate_code_verifier() -> Result<String> {
@@ -4907,10 +4927,20 @@ fn oauth_exchange_failure_result(
         ),
         provider_id: profile_id.to_string(),
         awaiting_credentials: true,
+        cancelled: false,
     }
 }
 
 fn run_oauth_login(oauth: &OAuthFlow, profile: &ProviderProfile) -> Result<LoginResult> {
+    run_interruptible_oauth_login(oauth, profile, &OAUTH_INTERRUPTS)
+}
+
+fn run_interruptible_oauth_login(
+    oauth: &OAuthFlow,
+    profile: &ProviderProfile,
+    interrupts: &OAuthInterrupts,
+) -> Result<LoginResult> {
+    let attempt = interrupts.start();
     let code_verifier = generate_code_verifier()?;
     let code_challenge = pkce_code_challenge(&code_verifier);
     let state = if oauth.protocol == OAuthProtocol::AnthropicClaude {
@@ -4986,7 +5016,23 @@ directly into dext. /login cancel aborts."
         .map(|notice| format!("\n{notice}"))
         .unwrap_or_default();
 
-    match open_url_in_browser(&authorize_url) {
+    let cancelled = || {
+        clear_pending_oauth_if_matches(&profile.id, &code_verifier, &state);
+        LoginResult {
+            message: format!("cancelled pending OAuth login for '{}'.", profile.id),
+            provider_id: profile.id.clone(),
+            awaiting_credentials: false,
+            cancelled: true,
+        }
+    };
+    if !attempt.is_current() {
+        return Ok(cancelled());
+    }
+    let launch = open_url_in_browser(&authorize_url);
+    if !attempt.is_current() {
+        return Ok(cancelled());
+    }
+    match launch {
         Ok(msg) if msg.starts_with("disabled-by-") => {
             set_active_provider_in_catalog(&profile.id)?;
             let reason = if msg == "disabled-by-wsl" {
@@ -5000,6 +5046,7 @@ directly into dext. /login cancel aborts."
                 ),
                 provider_id: profile.id.clone(),
                 awaiting_credentials: true,
+                cancelled: false,
             });
         }
         Ok(_) => {}
@@ -5011,6 +5058,7 @@ directly into dext. /login cancel aborts."
                 ),
                 provider_id: profile.id.clone(),
                 awaiting_credentials: true,
+                cancelled: false,
             });
         }
     }
@@ -5023,23 +5071,53 @@ directly into dext. /login cancel aborts."
             ),
             provider_id: profile.id.clone(),
             awaiting_credentials: true,
+            cancelled: false,
         });
     };
 
-    let received = match rx2.recv_timeout(std::time::Duration::from_secs(120)) {
-        Ok(received) => received,
-        Err(_) => {
-            set_active_provider_in_catalog(&profile.id)?;
-            return Ok(LoginResult {
-                message: format!(
-                    "OAuth login timed out (120s).\n\nOpen this URL manually:\n{authorize_url}\n\n{manual_hint}{listener_suffix}"
-                ),
-                provider_id: profile.id.clone(),
-                awaiting_credentials: true,
-            });
+    let wait_for_callback = || -> Option<ReceivedOAuthCallback> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            if !attempt.is_current() {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match rx2.recv_timeout(remaining.min(std::time::Duration::from_millis(100))) {
+                Ok(received) => return Some(received),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
         }
     };
+    let received_opt = if tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(wait_for_callback)
+    } else {
+        wait_for_callback()
+    };
+    let Some(received) = received_opt else {
+        if !attempt.is_current() {
+            return Ok(cancelled());
+        }
+        set_active_provider_in_catalog(&profile.id)?;
+        return Ok(LoginResult {
+            message: format!(
+                "OAuth login timed out (120s).\n\nOpen this URL manually:\n{authorize_url}\n\n{manual_hint}{listener_suffix}"
+            ),
+            provider_id: profile.id.clone(),
+            awaiting_credentials: true,
+            cancelled: false,
+        });
+    };
 
+    if !attempt.is_current() {
+        let _ = received.browser_result.send(OAuthBrowserResult::Failure);
+        return Ok(cancelled());
+    }
     let kind = received.kind;
     let code = match kind {
         OAuthCallbackKind::Code(code) => code,
@@ -5052,8 +5130,13 @@ directly into dext. /login cancel aborts."
             );
         }
     };
-    let token_response = exchange_oauth_code(oauth, &code, &code_verifier, &state, &redirect_uri);
+    let token_response =
+        exchange_oauth_code(oauth, &code, &code_verifier, &state, &redirect_uri, attempt);
 
+    if !attempt.is_current() {
+        let _ = received.browser_result.send(OAuthBrowserResult::Failure);
+        return Ok(cancelled());
+    }
     match token_response {
         Ok(tokens) => {
             if !pending_oauth_matches(&profile.id, &code_verifier, &state) {
@@ -5082,6 +5165,7 @@ directly into dext. /login cancel aborts."
                     ),
                     provider_id: profile.id.clone(),
                     awaiting_credentials: false,
+                    cancelled: false,
                 })
             })();
             let browser_result = if login.is_ok() {
@@ -5214,7 +5298,57 @@ fn clear_pending_oauth_if_matches(provider_id: &str, code_verifier: &str, state:
     }
 }
 
+#[derive(Default)]
+struct OAuthInterrupts(std::sync::atomic::AtomicU64);
+
+static OAUTH_INTERRUPTS: OAuthInterrupts = OAuthInterrupts(std::sync::atomic::AtomicU64::new(0));
+
+impl OAuthInterrupts {
+    fn interrupt(&self) -> u64 {
+        self.0
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    fn start(&self) -> OAuthAttempt<'_> {
+        OAuthAttempt {
+            interrupts: self,
+            epoch: self.interrupt(),
+        }
+    }
+
+    fn current(&self) -> OAuthAttempt<'_> {
+        OAuthAttempt {
+            interrupts: self,
+            epoch: self.0.load(std::sync::atomic::Ordering::SeqCst),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OAuthAttempt<'a> {
+    interrupts: &'a OAuthInterrupts,
+    epoch: u64,
+}
+
+impl OAuthAttempt<'_> {
+    fn is_current(self) -> bool {
+        self.interrupts.current().epoch == self.epoch
+    }
+
+    async fn interrupted(self) {
+        while self.is_current() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+pub(crate) fn interrupt_active_oauth_login() {
+    OAUTH_INTERRUPTS.interrupt();
+}
+
 pub(crate) fn cancel_pending_oauth_login() -> bool {
+    interrupt_active_oauth_login();
     let had_callback_login = pending_oauth_path().exists();
     clear_pending_oauth();
     had_callback_login
@@ -5392,6 +5526,7 @@ pub(crate) fn try_complete_oauth_from_callback(
     input: &str,
     expected_provider: Option<&str>,
 ) -> Result<Option<String>> {
+    let attempt = OAUTH_INTERRUPTS.current();
     let Some((parsed, pending)) = validate_pending_oauth_callback(input, expected_provider)? else {
         return Ok(None);
     };
@@ -5415,7 +5550,17 @@ pub(crate) fn try_complete_oauth_from_callback(
         &pending.code_verifier,
         &pending.state,
         &pending.redirect_uri,
-    )?;
+        attempt,
+    );
+    if !attempt.is_current() {
+        clear_pending_oauth_if_matches(
+            &pending.provider_id,
+            &pending.code_verifier,
+            &pending.state,
+        );
+        anyhow::bail!("OAuth login cancelled");
+    }
+    let tokens = tokens?;
     if !pending_oauth_matches(&pending.provider_id, &pending.code_verifier, &pending.state) {
         anyhow::bail!(
             "OAuth login was superseded by a newer login attempt. Complete the newest browser flow instead."
@@ -5528,8 +5673,8 @@ fn kimi_device_name() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-fn oauth_http_client() -> Result<reqwest::blocking::Client> {
-    provider_blocking_http_client_builder()
+fn oauth_http_client() -> Result<reqwest::Client> {
+    provider_async_http_client_builder()
         .connect_timeout(OAUTH_CONNECT_TIMEOUT)
         .timeout(OAUTH_REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
@@ -5537,15 +5682,13 @@ fn oauth_http_client() -> Result<reqwest::blocking::Client> {
         .context("build OAuth HTTP client")
 }
 
-fn read_oauth_json_response(mut response: reqwest::blocking::Response) -> Result<Value> {
+async fn read_oauth_json_response(mut response: reqwest::Response) -> Result<Value> {
     let mut bytes = Vec::new();
-    response
-        .by_ref()
-        .take(OAUTH_RESPONSE_MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .context("read OAuth response")?;
-    if bytes.len() as u64 > OAUTH_RESPONSE_MAX_BYTES {
-        anyhow::bail!("OAuth response exceeded the {OAUTH_RESPONSE_MAX_BYTES} byte limit");
+    while let Some(chunk) = response.chunk().await.context("read OAuth response")? {
+        if (bytes.len() as u64).saturating_add(chunk.len() as u64) > OAUTH_RESPONSE_MAX_BYTES {
+            anyhow::bail!("OAuth response exceeded the {OAUTH_RESPONSE_MAX_BYTES} byte limit");
+        }
+        bytes.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&bytes).context("OAuth response was not valid JSON")
 }
@@ -5556,125 +5699,154 @@ fn exchange_oauth_code(
     code_verifier: &str,
     state: &str,
     redirect_uri: &str,
+    attempt: OAuthAttempt<'_>,
 ) -> Result<ExchangedTokens> {
-    let client = oauth_http_client()?;
-    let mut request = client.post(&oauth.token_url);
-    if oauth.protocol == OAuthProtocol::AnthropicClaude {
-        request = request.json(&json!({
-            "grant_type": "authorization_code",
-            "code": code,
-            "client_id": oauth.client_id,
-            "code_verifier": code_verifier,
-            "state": state,
-            "redirect_uri": redirect_uri,
-        }));
-    } else {
-        request = request.form(&[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("client_id", oauth.client_id.as_str()),
-            ("code_verifier", code_verifier),
-            ("redirect_uri", redirect_uri),
-        ]);
-    }
-    let resp = request.send().context("token exchange request failed")?;
-    let status = resp.status();
-    if !status.is_success() {
-        anyhow::bail!("token exchange failed ({status}): provider rejected the OAuth exchange");
-    }
-    let body = read_oauth_json_response(resp).context("token exchange response was invalid")?;
-
-    let access_token = body
-        .get("access_token")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| anyhow::anyhow!("no access_token in OAuth response"))?;
-    let refresh_token = body
-        .get("refresh_token")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_string);
-    let expires_at = oauth_expires_at_from_response(
-        &body,
+    let oauth = oauth.clone();
+    let code = code.to_string();
+    let code_verifier = code_verifier.to_string();
+    let state = state.to_string();
+    let redirect_uri = redirect_uri.to_string();
+    let exchange = async move {
+        let client = oauth_http_client()?;
+        let mut request = client.post(&oauth.token_url);
         if oauth.protocol == OAuthProtocol::AnthropicClaude {
-            300
+            request = request.json(&json!({
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": oauth.client_id,
+                "code_verifier": code_verifier,
+                "state": state,
+                "redirect_uri": redirect_uri,
+            }));
         } else {
-            0
-        },
-    );
-    if oauth.protocol == OAuthProtocol::AnthropicClaude {
-        if refresh_token.is_none() {
-            anyhow::bail!("no refresh_token in Anthropic OAuth response");
+            request = request.form(&[
+                ("grant_type", "authorization_code"),
+                ("code", code.as_str()),
+                ("client_id", oauth.client_id.as_str()),
+                ("code_verifier", code_verifier.as_str()),
+                ("redirect_uri", redirect_uri.as_str()),
+            ]);
         }
-        if expires_at.is_none() {
-            anyhow::bail!("no valid expires_in in Anthropic OAuth response");
+        let resp = request
+            .send()
+            .await
+            .context("token exchange request failed")?;
+        let status = resp.status();
+        if !status.is_success() {
+            anyhow::bail!("token exchange failed ({status}): provider rejected the OAuth exchange");
         }
-    }
+        let body = read_oauth_json_response(resp)
+            .await
+            .context("token exchange response was invalid")?;
 
-    Ok(ExchangedTokens {
-        access_token,
-        refresh_token,
-        expires_at,
-    })
+        let access_token = body
+            .get("access_token")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!("no access_token in OAuth response"))?;
+        let refresh_token = body
+            .get("refresh_token")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string);
+        let expires_at = oauth_expires_at_from_response(
+            &body,
+            if oauth.protocol == OAuthProtocol::AnthropicClaude {
+                300
+            } else {
+                0
+            },
+        );
+        if oauth.protocol == OAuthProtocol::AnthropicClaude {
+            if refresh_token.is_none() {
+                anyhow::bail!("no refresh_token in Anthropic OAuth response");
+            }
+            if expires_at.is_none() {
+                anyhow::bail!("no valid expires_in in Anthropic OAuth response");
+            }
+        }
+
+        Ok(ExchangedTokens {
+            access_token,
+            refresh_token,
+            expires_at,
+        })
+    };
+    run_provider_future(async {
+        tokio::select! {
+            biased;
+            _ = attempt.interrupted() => anyhow::bail!("OAuth login cancelled"),
+            result = exchange => result,
+        }
+    })?
 }
 
 fn exchange_oauth_refresh_token(oauth: &OAuthFlow, refresh_token: &str) -> Result<ExchangedTokens> {
-    let client = oauth_http_client()?;
-    let mut request = client.post(&oauth.token_url);
-    if oauth.protocol == OAuthProtocol::AnthropicClaude {
-        request = request.json(&json!({
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "client_id": oauth.client_id,
-        }));
-    } else {
-        request = request.form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-            ("client_id", oauth.client_id.as_str()),
-        ]);
-    }
-    let resp = request.send().context("token refresh request failed")?;
-    let status = resp.status();
-    if !status.is_success() {
-        anyhow::bail!("token refresh failed ({status}): provider rejected the OAuth refresh");
-    }
-    let body = read_oauth_json_response(resp).context("token refresh response was invalid")?;
-
-    let access_token = body
-        .get("access_token")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| anyhow::anyhow!("no access_token in OAuth refresh response"))?;
-    let next_refresh = body
-        .get("refresh_token")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .or_else(|| Some(refresh_token.to_string()));
-    let expires_at = oauth_expires_at_from_response(
-        &body,
+    let oauth = oauth.clone();
+    let refresh_token = refresh_token.to_string();
+    run_provider_future(async move {
+        let client = oauth_http_client()?;
+        let mut request = client.post(&oauth.token_url);
         if oauth.protocol == OAuthProtocol::AnthropicClaude {
-            300
+            request = request.json(&json!({
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": oauth.client_id,
+            }));
         } else {
-            0
-        },
-    );
-    if oauth.protocol == OAuthProtocol::AnthropicClaude && expires_at.is_none() {
-        anyhow::bail!("no valid expires_in in Anthropic OAuth refresh response");
-    }
+            request = request.form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token.as_str()),
+                ("client_id", oauth.client_id.as_str()),
+            ]);
+        }
+        let resp = request
+            .send()
+            .await
+            .context("token refresh request failed")?;
+        let status = resp.status();
+        if !status.is_success() {
+            anyhow::bail!("token refresh failed ({status}): provider rejected the OAuth refresh");
+        }
+        let body = read_oauth_json_response(resp)
+            .await
+            .context("token refresh response was invalid")?;
 
-    Ok(ExchangedTokens {
-        access_token,
-        refresh_token: next_refresh,
-        expires_at,
-    })
+        let access_token = body
+            .get("access_token")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!("no access_token in OAuth refresh response"))?;
+        let next_refresh = body
+            .get("refresh_token")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string)
+            .or(Some(refresh_token));
+        let expires_at = oauth_expires_at_from_response(
+            &body,
+            if oauth.protocol == OAuthProtocol::AnthropicClaude {
+                300
+            } else {
+                0
+            },
+        );
+        if oauth.protocol == OAuthProtocol::AnthropicClaude && expires_at.is_none() {
+            anyhow::bail!("no valid expires_in in Anthropic OAuth refresh response");
+        }
+
+        Ok(ExchangedTokens {
+            access_token,
+            refresh_token: next_refresh,
+            expires_at,
+        })
+    })?
 }
 
 fn refresh_oauth_credential_if_needed(
@@ -5830,17 +6002,8 @@ pub(crate) fn login_provider(
                 message: format!("provider '{}' selected. No API key required.", profile.id),
                 provider_id: profile.id.clone(),
                 awaiting_credentials: false,
+                cancelled: false,
             });
-        }
-
-        if explicit_web
-            && !anthropic_subscription_login
-            && store
-                .providers
-                .remove(&canonical_provider_id(&profile.id))
-                .is_some()
-        {
-            save_auth_store(&store)?;
         }
 
         if !explicit_web && anthropic_subscription_login {
@@ -5861,6 +6024,7 @@ pub(crate) fn login_provider(
                     ),
                     provider_id: profile.id.clone(),
                     awaiting_credentials: false,
+                    cancelled: false,
                 });
             }
         }
@@ -5879,6 +6043,7 @@ pub(crate) fn login_provider(
                     ),
                     provider_id: profile.id.clone(),
                     awaiting_credentials: false,
+                    cancelled: false,
                 });
             }
 
@@ -5898,6 +6063,7 @@ pub(crate) fn login_provider(
                     ),
                     provider_id: profile.id.clone(),
                     awaiting_credentials: false,
+                    cancelled: false,
                 });
             }
         }
@@ -5917,6 +6083,7 @@ pub(crate) fn login_provider(
                     ),
                     provider_id: profile.id.clone(),
                     awaiting_credentials: false,
+                    cancelled: false,
                 });
             }
             anyhow::bail!(
@@ -5990,6 +6157,7 @@ pub(crate) fn login_provider(
                 message: msg,
                 provider_id: profile.id.clone(),
                 awaiting_credentials: true,
+                cancelled: false,
             });
         }
     }
@@ -6008,6 +6176,7 @@ pub(crate) fn login_provider(
             message: msg,
             provider_id: profile.id.clone(),
             awaiting_credentials: false,
+            cancelled: false,
         });
     }
 
@@ -6036,6 +6205,7 @@ pub(crate) fn login_provider(
         ),
         provider_id: profile.id.clone(),
         awaiting_credentials: false,
+        cancelled: false,
     })
 }
 
@@ -6434,6 +6604,98 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).expect("create temp home");
         path
+    }
+
+    #[tokio::test]
+    async fn llama_context_probe_rejects_a_valid_prefix_of_an_interrupted_body() -> Result<()> {
+        use std::io::{BufRead as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let server = std::thread::spawn(move || -> io::Result<()> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            for (path, body, extra) in [
+                ("/props", r#"{"n_ctx":99999}"#, 10),
+                ("/slots", r#"{"n_ctx":8192}"#, 0),
+            ] {
+                let (mut stream, _) = loop {
+                    match listener.accept() {
+                        Ok(pair) => break pair,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(error) => return Err(error),
+                    }
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut request = String::new();
+                io::BufReader::new(&stream).read_line(&mut request)?;
+                assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len() + extra
+                )?;
+            }
+            Ok(())
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()?;
+        let tokens = fetch_llama_context_window(&client, &format!("http://{addr}")).await;
+        assert_eq!(tokens, Some(8192));
+        server.join().expect("context fixture panicked")?;
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_exchange_stops_waiting_when_interrupted() -> Result<()> {
+        let interrupts = std::sync::Arc::new(OAuthInterrupts::default());
+        let server_interrupts = interrupts.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let server = std::thread::spawn(move || -> io::Result<()> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let _socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            server_interrupts.interrupt();
+            // Keep the connection open so cancellation, not EOF, wins.
+            std::thread::sleep(Duration::from_secs(1));
+            Ok(())
+        });
+        let profile = built_in_provider_profiles()
+            .into_iter()
+            .find(|profile| profile.id == "chatgpt")
+            .context("ChatGPT profile")?;
+        let mut oauth = profile.oauth_flow.context("ChatGPT flow")?;
+        oauth.token_url = format!("http://{addr}/token");
+        let attempt = interrupts.start();
+        let result = exchange_oauth_code(
+            &oauth,
+            "fixture",
+            "verifier",
+            "state",
+            "http://localhost:1455/auth/callback",
+            attempt,
+        );
+        assert!(matches!(result, Err(error) if error.to_string() == "OAuth login cancelled"));
+        server.join().expect("OAuth fixture panicked")?;
+        Ok(())
     }
 
     #[test]
@@ -7019,7 +7281,8 @@ mod tests {
             oauth.redirect_uri = Some(format!("http://localhost:{preferred}/callback"));
             oauth.token_url = format!("http://{token_address}/token");
             profile.oauth_flow = Some(oauth.clone());
-            let login = run_oauth_login(&oauth, &profile);
+            let login =
+                run_interruptible_oauth_login(&oauth, &profile, &OAuthInterrupts::default());
             let token_result = token_server.join();
             let browser_result = browser.join();
             let token_request =
@@ -7152,6 +7415,14 @@ mod tests {
     }
 
     #[test]
+    fn oauth_refresh_rotates_and_persists_tokens_inside_tokio() -> Result<()> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?
+            .block_on(async { oauth_refresh_rotates_and_persists_tokens() })
+    }
+
     fn oauth_refresh_rotates_and_persists_tokens() -> Result<()> {
         let _guard = crate::test_env_lock();
         let home = temp_home("oauth-refresh-rotation");
@@ -7302,5 +7573,38 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&home);
         result
+    }
+
+    #[test]
+    fn auth_store_normalization_prefers_canonical_id_over_aliases() {
+        let normalized = normalize_auth_store(AuthStore {
+            version: AUTH_STORE_VERSION,
+            providers: HashMap::from([
+                (
+                    "codex".to_string(),
+                    StoredCredential::ApiKey {
+                        key: "alias-key".to_string(),
+                    },
+                ),
+                (
+                    "ChatGPT".to_string(),
+                    StoredCredential::ApiKey {
+                        key: "canonical-key".to_string(),
+                    },
+                ),
+                (
+                    "openai-codex".to_string(),
+                    StoredCredential::ApiKey {
+                        key: "second-alias-key".to_string(),
+                    },
+                ),
+            ]),
+        });
+
+        assert_eq!(normalized.providers.len(), 1);
+        assert!(matches!(
+            normalized.providers.get("chatgpt"),
+            Some(StoredCredential::ApiKey { key }) if key == "canonical-key"
+        ));
     }
 }

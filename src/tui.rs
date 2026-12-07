@@ -1264,8 +1264,6 @@ struct CachedTranscriptVariant {
 struct TranscriptLayoutState {
     transcript_area: Rect,
     input_area: Rect,
-    total_lines: usize,
-    visible_lines: usize,
     live_indicator_lines: usize,
     live_indicator_top_padding: usize,
     live_indicator_visible: bool,
@@ -1855,7 +1853,6 @@ struct TuiState {
     render_cache: HashMap<u64, CachedTranscriptRender>,
     render_cache_weight: usize,
     transcript_rendered_width: u16,
-    transcript_scroll_offset: usize,
     transcript_hover_expandable: Option<usize>,
     transcript_area: Rect,
     input_area: Rect,
@@ -1863,11 +1860,8 @@ struct TuiState {
     live_indicator_height: u16,
     live_indicator_visible: bool,
     live_indicator_text: Option<Text<'static>>,
-    transcript_total_lines: usize,
-    transcript_visible_lines: usize,
     live_indicator_lines: usize,
     live_indicator_top_padding: usize,
-    transcript_scroll_max: usize,
     live_indicator_scroll_start: usize,
     live_indicator_scroll_end: usize,
     transcript_line_layout: Vec<(usize, usize)>,
@@ -2018,7 +2012,6 @@ impl TuiState {
             render_cache: HashMap::new(),
             render_cache_weight: 0,
             transcript_rendered_width: 0,
-            transcript_scroll_offset: 0,
             transcript_hover_expandable: None,
             transcript_area: Rect::default(),
             input_area: Rect::default(),
@@ -2026,11 +2019,8 @@ impl TuiState {
             live_indicator_height: 0,
             live_indicator_visible: false,
             live_indicator_text: None,
-            transcript_total_lines: 0,
-            transcript_visible_lines: 0,
             live_indicator_lines: 0,
             live_indicator_top_padding: 0,
-            transcript_scroll_max: 0,
             live_indicator_scroll_start: 0,
             live_indicator_scroll_end: 0,
             transcript_line_layout: Vec::new(),
@@ -2174,7 +2164,7 @@ impl TuiState {
     fn begin_git_branch_refresh(&mut self) -> bool {
         let stale = self
             .git_branch_refreshed
-            .is_none_or(|refreshed| refreshed.elapsed() > Duration::from_secs(2));
+            .is_none_or(|refreshed| refreshed.elapsed() >= Duration::from_secs(2));
         if self.git_refresh_in_flight || !stale {
             return false;
         }
@@ -3564,46 +3554,6 @@ impl TuiState {
             .is_some_and(Self::line_precedes_history_spacing)
     }
 
-    fn scroll_transcript_by(&mut self, delta: isize) {
-        if delta >= 0 {
-            self.transcript_scroll_offset = self
-                .transcript_scroll_offset
-                .saturating_add(delta as usize)
-                .min(self.transcript_scroll_max);
-        } else {
-            self.transcript_scroll_offset = self
-                .transcript_scroll_offset
-                .saturating_sub(delta.unsigned_abs())
-                .min(self.transcript_scroll_max);
-        }
-        self.update_transcript_scroll_status();
-    }
-
-    fn jump_transcript_to_top(&mut self) {
-        self.transcript_scroll_offset = self.transcript_scroll_max;
-        self.update_transcript_scroll_status();
-    }
-
-    fn jump_transcript_to_bottom(&mut self) {
-        self.transcript_scroll_offset = 0;
-        self.update_transcript_scroll_status();
-    }
-
-    fn clamp_transcript_scroll(&mut self) {
-        self.transcript_scroll_offset = self
-            .transcript_scroll_offset
-            .min(self.transcript_scroll_max);
-    }
-
-    fn update_transcript_scroll_status(&mut self) {
-        self.clamp_transcript_scroll();
-        self.status = if self.transcript_scroll_offset == 0 {
-            "scroll: live".to_string()
-        } else {
-            format!("scroll: +{} lines", self.transcript_scroll_offset)
-        };
-    }
-
     fn reset_slash_completion_selection(&mut self) {
         if self.input.trim_start().starts_with('/') {
             self.slash_acomp_sel = Some(0);
@@ -3793,36 +3743,9 @@ impl TuiState {
             abstract_input_with_spans(&self.input, &self.input_preview_spans);
     }
 
-    fn managed_region_contains(&self, column: u16, row: u16) -> bool {
-        let transcript = self.transcript_area;
-        let input = self.input_area;
-        let inspector = self.inspector_area;
-        let transcript_contains = transcript.width > 0
-            && transcript.height > 0
-            && column >= transcript.x
-            && column < transcript.x.saturating_add(transcript.width)
-            && row >= transcript.y
-            && row < transcript.y.saturating_add(transcript.height);
-        let input_contains = input.width > 0
-            && input.height > 0
-            && column >= input.x
-            && column < input.x.saturating_add(input.width)
-            && row >= input.y
-            && row < input.y.saturating_add(input.height);
-        let inspector_contains = inspector.width > 0
-            && inspector.height > 0
-            && column >= inspector.x
-            && column < inspector.x.saturating_add(inspector.width)
-            && row >= inspector.y
-            && row < inspector.y.saturating_add(inspector.height);
-        transcript_contains || input_contains || inspector_contains
-    }
-
     fn set_transcript_layout(&mut self, layout: TranscriptLayoutState) {
         self.transcript_area = layout.transcript_area;
         self.input_area = layout.input_area;
-        self.transcript_total_lines = layout.total_lines;
-        self.transcript_visible_lines = layout.visible_lines;
         self.live_indicator_lines = layout.live_indicator_lines;
         self.live_indicator_top_padding = layout.live_indicator_top_padding;
         self.live_indicator_visible = layout.live_indicator_visible;
@@ -3831,10 +3754,8 @@ impl TuiState {
         self.transcript_line_layout = layout.transcript_line_layout;
         self.live_indicator_line_layout = layout.live_indicator_line_layout;
         self.live_indicator_text = layout.live_indicator_text;
-        self.transcript_scroll_max = layout.total_lines.saturating_sub(layout.visible_lines);
         self.live_indicator_height = layout.live_indicator_lines.min(u16::MAX as usize) as u16;
         self.transcript_hover_expandable = None;
-        self.clamp_transcript_scroll();
     }
 
     fn tool_tag_for(&mut self, call_id: &str) -> String {
@@ -10058,17 +9979,11 @@ fn render_transcript(frame: &mut ratatui::Frame, state: &mut TuiState, transcrip
         live_lines.insert(0, Line::from(""));
     }
     let live_indicator_lines = live_lines.len();
-    let viewport_height = transcript_area.height as usize;
-
-    state.transcript_scroll_max = 0;
-    state.transcript_scroll_offset = 0;
 
     if transcript_area.width == 0 || transcript_area.height == 0 || live_indicator_lines == 0 {
         state.set_transcript_layout(TranscriptLayoutState {
             transcript_area: content_area,
             input_area: state.input_area,
-            total_lines: 0,
-            visible_lines: viewport_height,
             live_indicator_lines: 0,
             live_indicator_top_padding: 0,
             live_indicator_visible: false,
@@ -10100,8 +10015,6 @@ fn render_transcript(frame: &mut ratatui::Frame, state: &mut TuiState, transcrip
     state.set_transcript_layout(TranscriptLayoutState {
         transcript_area: content_area,
         input_area: state.input_area,
-        total_lines: live_indicator_lines,
-        visible_lines: viewport_height,
         live_indicator_lines,
         live_indicator_top_padding: live_start,
         live_indicator_visible: true,
@@ -12051,20 +11964,6 @@ fn handle_mouse(state: &mut TuiState, mouse: MouseEvent) {
             MouseEventKind::ScrollDown => state.scroll_todo_view(1),
             _ => {}
         }
-        return;
-    }
-
-    let column = mouse.column;
-    let row = mouse.row;
-
-    match mouse.kind {
-        MouseEventKind::ScrollUp if state.managed_region_contains(column, row) => {
-            state.scroll_transcript_by(1);
-        }
-        MouseEventKind::ScrollDown if state.managed_region_contains(column, row) => {
-            state.scroll_transcript_by(-1);
-        }
-        _ => {}
     }
 }
 
@@ -12203,7 +12102,10 @@ fn handle_login_input_key(
                     "authenticating locally…".to_string()
                 };
                 state.clear_slash_completion_selection();
-                if non_secret_command {
+                if crate::is_login_cancel_command(&text) {
+                    crate::provider::interrupt_active_oauth_login();
+                    let _ = agent_input.send(FromTui::LoginCancel);
+                } else if non_secret_command {
                     let _ = agent_input.send(FromTui::Submit {
                         text,
                         pane_width: state.transcript_area.width,
@@ -12215,6 +12117,7 @@ fn handle_login_input_key(
         }
         (KeyCode::Esc, _) | (KeyCode::Char('c'), _) if key.code == KeyCode::Esc || is_ctrl => {
             if state.login_input.is_empty() && state.pending_login_provider.is_some() {
+                crate::provider::interrupt_active_oauth_login();
                 state.status = "canceling login…".to_string();
                 let _ = agent_input.send(FromTui::LoginCancel);
             } else {
@@ -12535,6 +12438,7 @@ fn handle_key(
     match (key.code, key.modifiers) {
         (KeyCode::Char('c'), m) if is_ctrl(m) => {
             if state.agent_busy {
+                crate::provider::interrupt_active_oauth_login();
                 if interrupt.swap(true, Ordering::SeqCst) {
                     state.quit = true;
                     let _ = agent_input.send(FromTui::Quit);
@@ -12542,6 +12446,7 @@ fn handle_key(
                     state.status = "interrupting… Ctrl+C again quits".to_string();
                 }
             } else if state.input.is_empty() {
+                crate::provider::interrupt_active_oauth_login();
                 state.quit = true;
                 let _ = agent_input.send(FromTui::Quit);
             } else {
@@ -12551,6 +12456,7 @@ fn handle_key(
             }
         }
         (KeyCode::Char('d'), m) if is_ctrl(m) => {
+            crate::provider::interrupt_active_oauth_login();
             state.quit = true;
             let _ = agent_input.send(FromTui::Quit);
         }
@@ -12595,7 +12501,6 @@ fn handle_key(
                     set_last_tool_expanded(&mut state.transcript, &name, next_expanded);
                 if updated_pending || updated_retry || updated_transcript {
                     state.transcript_needs_rebuild |= updated_transcript;
-                    state.jump_transcript_to_bottom();
                     state.status = if next_expanded {
                         "expanded".to_string()
                     } else {
@@ -12646,6 +12551,7 @@ fn handle_key(
                 state.status = "inspector hidden".to_string();
             } else if state.agent_busy {
                 if state.input.trim().is_empty() {
+                    crate::provider::interrupt_active_oauth_login();
                     if interrupt.swap(true, Ordering::SeqCst) {
                         state.quit = true;
                         let _ = agent_input.send(FromTui::Quit);
@@ -12703,6 +12609,13 @@ fn handle_key(
                     state.close_resume_picker();
                     state.status = "session picker unavailable".to_string();
                 }
+                return;
+            }
+            if crate::is_login_cancel_command(&text) {
+                crate::provider::interrupt_active_oauth_login();
+                state.clear_input();
+                state.clear_slash_completion_selection();
+                let _ = agent_input.send(FromTui::LoginCancel);
                 return;
             }
             if state.agent_busy && state.pending_perm.is_none() {
@@ -12785,29 +12698,17 @@ fn handle_key(
                 state.quit = true;
             }
         }
-        (KeyCode::PageUp, _) => {
-            let step = state.transcript_visible_lines.saturating_sub(2).max(1) as isize;
-            state.scroll_transcript_by(step);
+        (KeyCode::PageUp | KeyCode::PageDown, _) => {}
+        (KeyCode::Up | KeyCode::Down, m) if m.contains(KeyModifiers::SHIFT) => {}
+        (KeyCode::Home, m) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+            state.cursor = state.input[..state.cursor]
+                .rfind('\n')
+                .map_or(0, |pos| pos + 1);
         }
-        (KeyCode::PageDown, _) => {
-            let step = state.transcript_visible_lines.saturating_sub(2).max(1) as isize;
-            state.scroll_transcript_by(-step);
-        }
-        (KeyCode::Up, m) if m.contains(KeyModifiers::SHIFT) => {
-            state.scroll_transcript_by(1);
-        }
-        (KeyCode::Down, m) if m.contains(KeyModifiers::SHIFT) => {
-            state.scroll_transcript_by(-1);
-        }
-        (KeyCode::Home, m)
-            if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
-        {
-            state.jump_transcript_to_top();
-        }
-        (KeyCode::End, m)
-            if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
-        {
-            state.jump_transcript_to_bottom();
+        (KeyCode::End, m) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+            state.cursor = state.input[state.cursor..]
+                .find('\n')
+                .map_or(state.input.len(), |pos| state.cursor + pos);
         }
         (KeyCode::Backspace, _) => {
             if state.cursor > 0 {
@@ -12901,6 +12802,17 @@ fn handle_key(
         (KeyCode::Char(c), m)
             if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
         {
+            if c == '@'
+                && !m.intersects(KeyModifiers::SUPER | KeyModifiers::META)
+                && !state.input.trim_start().starts_with('/')
+                && state.input[..state.cursor]
+                    .chars()
+                    .next_back()
+                    .is_none_or(char::is_whitespace)
+            {
+                start_path_picker(state);
+                return;
+            }
             state.insert_input_char(c);
             if !state.move_composer_to_login_input_if_secret() {
                 state.refresh_input_display_override();
@@ -13205,7 +13117,7 @@ async fn run_backend_viewer(
             _ = tokio::time::sleep_until(stream_deadline.unwrap_or_else(tokio::time::Instant::now)), if stream_deadline.is_some() => {
                 burst.flush(state);
             }
-            _ = tokio::time::sleep(timeout) => {
+            _ = tokio::time::sleep(timeout), if state.agent_busy || state.compacting => {
                 last_tick = Instant::now();
             }
             maybe_ev = ev_rx.recv() => {
@@ -13354,6 +13266,7 @@ struct TuiTasks {
 
 impl Drop for TuiTasks {
     fn drop(&mut self) {
+        crate::provider::interrupt_active_oauth_login();
         self.interrupt.store(true, Ordering::SeqCst);
         self.agent.abort();
         self.bridge.abort();
@@ -13536,6 +13449,7 @@ async fn render_session(mut agent: Agent, initial_task: Option<String>) -> Resul
                         if let Some(parsed) = parse_compact_slash(trimmed) {
                             match parsed {
                                 Ok(crate::CompactSlash::RunNow) => {
+                                    agent.interrupt.store(false, Ordering::SeqCst);
                                     let _ = agent.compact().await;
                                 }
                                 Ok(crate::CompactSlash::Status) => {
@@ -13624,6 +13538,7 @@ async fn render_session(mut agent: Agent, initial_task: Option<String>) -> Resul
                         git_epoch = git_epoch.wrapping_add(1);
                         let _ = picker_tx.send(ToTui::RootChanged(picker_root.clone()));
                     }
+                    agent.interrupt.store(false, Ordering::SeqCst);
                     agent.checkpoint_latest_session("outer_loop_autosave");
                 }
                 FromTui::LoginInput(mut text) => {
@@ -13649,6 +13564,7 @@ async fn render_session(mut agent: Agent, initial_task: Option<String>) -> Resul
                             });
                         }
                     }
+                    agent.interrupt.store(false, Ordering::SeqCst);
                     agent.checkpoint_latest_session("outer_loop_autosave");
                 }
                 FromTui::LoginCancel => {
@@ -13738,6 +13654,7 @@ async fn render_session(mut agent: Agent, initial_task: Option<String>) -> Resul
                             let _ = picker_tx.send(ToTui::ResumeLoadFailed(format!("{error:#}")));
                         }
                     }
+                    agent.interrupt.store(false, Ordering::SeqCst);
                     agent.checkpoint_latest_session("outer_loop_autosave");
                 }
                 FromTui::Quit => break,
@@ -13767,6 +13684,7 @@ async fn render_session(mut agent: Agent, initial_task: Option<String>) -> Resul
     let mut last_tick = Instant::now();
     let mut burst = StreamBurst::default();
     let mut draw_next = true;
+    let mut pending_input = None;
 
     while !state.quit {
         if let Some(picker) = state.path_picker.as_mut()
@@ -13855,11 +13773,31 @@ async fn render_session(mut agent: Agent, initial_task: Option<String>) -> Resul
             .checked_sub(last_tick.elapsed())
             .unwrap_or(Duration::ZERO);
 
+        let git_refresh_in = state
+            .git_branch_refreshed
+            .map_or(Duration::from_secs(2), |at| {
+                Duration::from_secs(2).saturating_sub(at.elapsed())
+            });
         let stream_deadline = burst.deadline;
         draw_next = true;
         tokio::select! {
-            key = key_rx.recv() => {
+            key = async {
+                match pending_input.take() {
+                    Some(event) => Some(event),
+                    None => key_rx.recv().await,
+                }
+            } => {
                 let ev = terminal_input_event(key)?;
+                if matches!(ev, Event::Resize(..)) {
+                    // The redraw queries the current terminal size; intermediate sizes are obsolete.
+                    for _ in 0..128 {
+                        match key_rx.try_recv() {
+                            Ok(Ok(Event::Resize(..))) => {}
+                            Ok(next) => { pending_input = Some(next); break; }
+                            Err(_) => break,
+                        }
+                    }
+                }
                 match ev {
                     Event::Key(k) => handle_key(
                         &mut state,
@@ -13877,8 +13815,11 @@ async fn render_session(mut agent: Agent, initial_task: Option<String>) -> Resul
             _ = tokio::time::sleep_until(stream_deadline.unwrap_or_else(tokio::time::Instant::now)), if stream_deadline.is_some() => {
                 burst.flush(&mut state);
             }
-            _ = tokio::time::sleep(timeout) => {
+            _ = tokio::time::sleep(timeout), if state.agent_busy || state.compacting => {
                 last_tick = Instant::now();
+            }
+            _ = tokio::time::sleep(git_refresh_in), if !state.git_refresh_in_flight => {
+                draw_next = false;
             }
             maybe_ev = ev_rx.recv() => {
                 let Some(msg) = maybe_ev else { break };
@@ -13888,6 +13829,7 @@ async fn render_session(mut agent: Agent, initial_task: Option<String>) -> Resul
     }
 
     burst.flush(&mut state);
+    crate::provider::interrupt_active_oauth_login();
     interrupt.store(true, Ordering::SeqCst);
     state.close_resume_picker();
     if let Some(pending) = state.pending_perm.take() {
@@ -14011,6 +13953,42 @@ mod tests {
         assert_eq!(restored.c_oflag, original.c_oflag);
         assert_eq!(restored.c_cflag, original.c_cflag);
         assert_eq!(restored.c_cc, original.c_cc);
+    }
+
+    #[test]
+    fn composer_home_end_and_at_picker_preserve_draft() {
+        let mut state = TuiState::new(
+            "test".into(),
+            1024,
+            ".".into(),
+            ApprovalProfile::Ask,
+            ThinkingEffort::Medium,
+        );
+        let (submit, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (control, _) = tokio::sync::mpsc::unbounded_channel();
+        let (steer, _) = tokio::sync::mpsc::unbounded_channel();
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let key = |state: &mut TuiState, key| {
+            handle_key(
+                state,
+                KeyEvent::new(key, KeyModifiers::NONE),
+                &submit,
+                &control,
+                &steer,
+                &flag,
+            )
+        };
+        state.replace_input("first\néclair ".into());
+        key(&mut state, KeyCode::Home);
+        assert_eq!(state.cursor, 6);
+        key(&mut state, KeyCode::End);
+        assert_eq!(state.cursor, state.input.len());
+        key(&mut state, KeyCode::Char('@'));
+        assert!(state.path_picker.is_some());
+        key(&mut state, KeyCode::Esc);
+        assert!(state.path_picker.is_none());
+        assert_eq!(state.input, "first\néclair ");
+        assert!(rx.try_recv().is_err());
     }
 
     #[cfg(unix)]

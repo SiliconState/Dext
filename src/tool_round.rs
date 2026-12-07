@@ -97,6 +97,18 @@ fn command_install_target_status(command: &str, root: &Path) -> Option<Option<bo
 }
 
 impl Agent {
+    async fn tool_verification_fingerprint(&self, directory: Option<PathBuf>) -> Option<String> {
+        let directory = directory?;
+        let pack_env = self.pack_hook_env.clone();
+        let profile = self.sandbox_profile;
+        tokio::task::spawn_blocking(move || {
+            verification::workspace_fingerprint_for_tool(&directory, &pack_env, profile.as_str())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn prepare_approved_image_call(
         &mut self,
         input: &mut Value,
@@ -318,17 +330,18 @@ impl Agent {
             let verification_directory = verification_spec
                 .as_ref()
                 .and_then(|spec| spec.effective_directory(&self.sandbox_root));
-            let verification_fingerprint =
-                verification_directory.as_deref().and_then(|directory| {
-                    verification::workspace_fingerprint_for_tool(
-                        directory,
-                        &self.pack_hook_env,
-                        self.sandbox_profile.as_str(),
-                    )
-                });
-            let verification_gate_eligible = verification_directory
-                .as_deref()
-                .is_some_and(verification::is_git_toplevel);
+            let verification_gate_eligible =
+                if let Some(directory) = verification_directory.as_ref() {
+                    let directory = directory.clone();
+                    tokio::task::spawn_blocking(move || verification::is_git_toplevel(&directory))
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+            let verification_fingerprint = self
+                .tool_verification_fingerprint(verification_directory)
+                .await;
             let noncanonical_dext_install = name == "bash"
                 && dext_checkout
                 && input["command"].as_str().is_some_and(|command| {
@@ -920,13 +933,7 @@ impl Agent {
                 let local_sudo_auth_needed = plans[idx].local_sudo_auth_needed;
                 if let Some(spec) = plans[idx].verification_spec.clone() {
                     let directory = spec.effective_directory(&root);
-                    let fingerprint = directory.as_deref().and_then(|directory| {
-                        verification::workspace_fingerprint_for_tool(
-                            directory,
-                            &self.pack_hook_env,
-                            self.sandbox_profile.as_str(),
-                        )
-                    });
+                    let fingerprint = self.tool_verification_fingerprint(directory.clone()).await;
                     plans[idx].verification_fingerprint = fingerprint.clone();
                     let install_error = spec
                         .is_install()
@@ -1103,6 +1110,11 @@ impl Agent {
                     )
                     .await
                 };
+                if (is_runtime || n == "bash" || self.tool_is_side_effect_capable(&n))
+                    && let Ok(mut cache) = read_cache.lock()
+                {
+                    cache.clear();
+                }
                 let r = if n == "read_image" {
                     r.and_then(|content| {
                         let result = serde_json::from_str::<image::ReadImageResult>(&content)
@@ -1114,20 +1126,6 @@ impl Agent {
                 } else {
                     r
                 };
-                if multi_verification_batch
-                    && let Some(spec) = plans[idx].verification_spec.as_ref()
-                {
-                    plans[idx].verification_post_fingerprint = spec
-                        .effective_directory(&root)
-                        .as_deref()
-                        .and_then(|directory| {
-                            verification::workspace_fingerprint_for_tool(
-                                directory,
-                                &self.pack_hook_env,
-                                self.sandbox_profile.as_str(),
-                            )
-                        });
-                }
                 if let Some(error) = persist_tool_journal_terminal(
                     &root,
                     &session_id,
@@ -1136,6 +1134,13 @@ impl Agent {
                     &r,
                 ) {
                     journal_terminal_errors.push(error);
+                }
+                if multi_verification_batch
+                    && let Some(spec) = plans[idx].verification_spec.as_ref()
+                {
+                    plans[idx].verification_post_fingerprint = self
+                        .tool_verification_fingerprint(spec.effective_directory(&root))
+                        .await;
                 }
                 builtin_outputs.insert(idx, r);
             }
@@ -1374,15 +1379,8 @@ impl Agent {
                 let post_fingerprint = if multi_verification_batch {
                     verification_post_fingerprint
                 } else {
-                    spec.effective_directory(&self.sandbox_root)
-                        .as_deref()
-                        .and_then(|directory| {
-                            verification::workspace_fingerprint_for_tool(
-                                directory,
-                                &self.pack_hook_env,
-                                self.sandbox_profile.as_str(),
-                            )
-                        })
+                    self.tool_verification_fingerprint(spec.effective_directory(&self.sandbox_root))
+                        .await
                 };
                 let fingerprint = verification_fingerprint.clone().unwrap_or_default();
                 let duration = started_at

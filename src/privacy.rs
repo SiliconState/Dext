@@ -701,28 +701,57 @@ pub(crate) fn redact_private_key_blocks<'a>(
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
-    let mut in_key = false;
+    let mut key_label = None;
     for segment in text.split_inclusive('\n') {
         let line = segment.strip_suffix('\n').unwrap_or(segment);
         let line = line.strip_suffix('\r').unwrap_or(line);
         let line_ending = &segment[line.len()..];
         let trimmed = line.trim();
-        if !in_key && trimmed.starts_with("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----") {
+        if key_label.is_none()
+            && let Some(rest) = trimmed.strip_prefix("-----BEGIN ")
+            && let Some((label, _)) = rest.split_once("PRIVATE KEY-----")
+        {
             counts.private_key = counts.private_key.saturating_add(1);
             out.push_str("[REDACTED_PRIVATE_KEY]");
             out.push_str(line_ending);
-            in_key = true;
+            key_label = Some(label);
             continue;
         }
-        if in_key {
-            if trimmed.starts_with("-----END ") && trimmed.contains("PRIVATE KEY-----") {
-                in_key = false;
+        if let Some(label) = key_label {
+            if trimmed
+                .strip_prefix("-----END ")
+                .and_then(|rest| rest.strip_suffix("PRIVATE KEY-----"))
+                == Some(label)
+            {
+                key_label = None;
             }
             continue;
         }
         out.push_str(segment);
     }
+    if key_label.is_some() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("[REDACTED_PRIVATE_KEY: unterminated block; remaining text withheld]");
+        if text.ends_with('\n') {
+            out.push('\n');
+        }
+    }
     Cow::Owned(out)
+}
+
+#[test]
+fn unterminated_private_key_marks_withheld_tail() {
+    let mut counts = PrivacyFindingCounts::default();
+    let output = redact_private_key_blocks(
+        "prefix\n-----BEGIN TEST PRIVATE KEY----- extra\n-----END DIFFERENT PRIVATE KEY-----\nsecret tail",
+        &mut counts,
+    );
+    assert!(output.starts_with("prefix\n[REDACTED_PRIVATE_KEY]"));
+    assert!(output.contains("remaining text withheld"));
+    assert!(!output.contains("secret tail"));
+    assert_eq!(counts.private_key, 1);
 }
 
 pub(crate) fn redact_secret_assignments<'a>(

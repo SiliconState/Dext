@@ -40,11 +40,11 @@ fn is_zero_cost(cost: &f64) -> bool {
 impl Usage {
     pub(crate) fn add(&mut self, o: Usage) {
         let known = match (self.cost_usd, o.cost_usd) {
-            (Some(lhs), Some(rhs)) => Some(lhs + rhs).filter(|cost| cost.is_finite()),
+            (Some(lhs), Some(rhs)) => Some((lhs + rhs).min(f64::MAX)),
             (lhs, rhs) => lhs.or(rhs),
         };
         self.unpriced_cost_usd = if known.is_some() {
-            self.unpriced_estimate() + o.unpriced_estimate()
+            (self.unpriced_estimate() + o.unpriced_estimate()).min(f64::MAX)
         } else {
             0.0
         };
@@ -87,7 +87,7 @@ impl Usage {
     }
 
     pub(crate) fn estimated_cost_usd(&self) -> f64 {
-        self.cost_usd.unwrap_or_default() + self.unpriced_estimate()
+        (self.cost_usd.unwrap_or_default() + self.unpriced_estimate()).min(f64::MAX)
     }
 
     fn unpriced_estimate(&self) -> f64 {

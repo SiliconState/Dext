@@ -7594,8 +7594,11 @@ async fn assert_provider_http_retry_contract_case(
     let server = std::thread::spawn(move || {
         let mut bodies = Vec::new();
         for request_index in 0..requests {
-            let mut stream = accept_test_connection(&listener, Duration::from_secs(5))
-                .expect("accept streaming request");
+            let mut stream = accept_test_connection(
+                &listener,
+                Duration::from_secs(if large_body { 30 } else { 5 }),
+            )
+            .expect("accept streaming request");
             let mut request = Vec::new();
             let mut buf = [0u8; 1024];
             let header_end = loop {
@@ -10331,19 +10334,17 @@ fn background_test_candidate(agent: &mut Agent) -> tokio::sync::oneshot::Sender<
     let (_, preserved) = agent.split_compaction_inputs(&agent.history[..split]);
     let (tx, rx) = tokio::sync::oneshot::channel();
     agent.background.job = Some(compaction::BackgroundJob {
-        worker: compaction::SummaryWorker {
-            task: tokio::spawn(async move { Ok(rx.await?) }),
-            cancel: Arc::new(AtomicBool::new(false)),
-            accounting: Arc::new(Mutex::new(compaction::SummaryAccounting {
+        worker: compaction::SummaryWorker::fixture(
+            async move { Ok(rx.await?) },
+            compaction::SummaryAccounting {
                 usage: Usage {
                     input: 11,
                     output: 7,
                     ..Default::default()
                 },
                 ..Default::default()
-            })),
-            started: std::time::Instant::now(),
-        },
+            },
+        ),
         id: "test-job".into(),
         session: agent.session_id.clone(),
         turn: "test-turn".into(),
@@ -10824,8 +10825,7 @@ async fn background_compaction_policy_changes_cancel_and_account_once() -> Resul
                 .as_ref()
                 .unwrap()
                 .worker
-                .cancel
-                .load(Ordering::SeqCst)
+                .cancellation_requested()
         );
         assert_eq!(agent.session_usage.input, 0);
         assert_eq!(agent.session_usage.output, 0);
@@ -15937,6 +15937,24 @@ fn doctor_reports_bounded_latest_state_without_executing_auth_references() -> Re
 }
 
 #[test]
+fn doctor_finds_latest_in_a_large_session_directory() -> Result<()> {
+    let _guard = EnvGuard::new(&["DEXT_SESSIONS_DIR"]);
+    let root = temp_test_dir("doctor-large-session-dir");
+    let sessions = root.join("sessions");
+    unsafe { std::env::set_var("DEXT_SESSIONS_DIR", &sessions) };
+    std::fs::create_dir_all(&sessions)?;
+    for n in 0..300 {
+        std::fs::write(sessions.join(format!("entry-{n:03}")), "")?;
+    }
+    let latest = session_latest_session_path(&root, "current");
+    atomic_write_bytes(&latest, b"{}\n")?;
+    assert_eq!(doctor_latest_session_path(&root).unwrap(), latest);
+    assert!(render_session_listing(&root).contains("current"));
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn doctor_rejects_symlinked_latest_session_entries() -> Result<()> {
     #[cfg(unix)]
     {
@@ -16683,12 +16701,14 @@ async fn provider_responses_large_terminal_frame_completes_over_http() -> Result
     let terminal = json!({"type":"response.completed", "response": {
         "status":"completed", "usage":{"input_tokens":17,"output_tokens":9},
         "output":[{"type":"reasoning", "id":"rs_large", "summary":[],
-            "encrypted_content":"x".repeat(300_000)}]}});
+            "encrypted_content":"x".repeat(300_000)},
+            {"type":"message", "id":"msg_1", "role":"assistant", "content":[
+                {"type":"output_text", "text":"visible answer"}]}]}});
     let streamed_item = json!({"type":"response.output_item.done", "item": {
         "type":"reasoning", "id":"rs_large", "summary":[],
         "encrypted_content":"streamed-state"}});
     let body = format!(
-        "data: {streamed_item}\n\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"visible answer\"}}\n\nevent: response.completed\ndata: {terminal}\n\n"
+        "data: {streamed_item}\n\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"out of order preview\"}}\n\nevent: response.completed\ndata: {terminal}\n\n"
     );
     for contract in [
         RequestContract::ChatGptResponses,
@@ -16747,13 +16767,23 @@ async fn provider_responses_large_terminal_frame_completes_over_http() -> Result
         } else {
             assert!(reasoning.is_none());
         }
+        let events = drain_events(&mut rx);
+        let text_updates = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::TextDelta(text) => Some(("delta", text.as_str())),
+                AgentEvent::TextBlockComplete(text) => Some(("complete", text.as_str())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         assert_eq!(
-            drain_events(&mut rx)
-                .iter()
-                .filter(|event| matches!(event,
-            AgentEvent::TextDelta(text) if text == "visible answer"))
-                .count(),
-            1
+            text_updates,
+            [
+                ("delta", "out of order preview"),
+                ("complete", ""),
+                ("delta", "visible answer"),
+                ("complete", "visible answer"),
+            ]
         );
     }
     Ok(())
@@ -16969,6 +16999,46 @@ fn sync_runner_times_out() {
     .expect_err("expected timeout");
     assert!(err.contains("timed out after"), "{err}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sync_runner_times_out_while_stdin_is_blocked() {
+    let mut cmd = Command::new(bash_executable_path());
+    cmd.args([
+        "--noprofile",
+        "--norc",
+        "-c",
+        "printf 'waiting\\n'; exec sleep 5",
+    ]);
+    let started = std::time::Instant::now();
+    let error = run_sync_command_limited(
+        cmd,
+        Some(&"x".repeat(1024 * 1024)),
+        1024,
+        "blocked input fixture",
+        Duration::from_millis(500),
+    )
+    .expect_err("stdin should share the process deadline");
+    assert!(error.contains("timed out after 500ms"), "{error}");
+    assert!(error.contains("waiting\n"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+#[test]
+fn sync_runner_delivers_stdin_and_closes_the_pipe() {
+    let mut cmd = Command::new(bash_executable_path());
+    cmd.args(["--noprofile", "--norc", "-c", "cat; printf 'end\\n'"]);
+    let input = "input line\n".repeat(16_384);
+    let (out, _, status) = run_sync_command_limited(
+        cmd,
+        Some(&input),
+        input.len() + 128,
+        "echo input fixture",
+        Duration::from_secs(5),
+    )
+    .expect("all input should arrive before EOF");
+    assert_eq!(status, 0);
+    assert_eq!(out.render("stdout"), format!("{input}end\n"));
 }
 
 #[cfg(unix)]
@@ -17543,6 +17613,46 @@ fn read_file_explicit_window_uses_larger_model_context_cap_and_cache() {
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn read_file_cache_bounds_retention_and_invalidates_after_mutation() {
+    let root = temp_test_dir("bounded-read-cache");
+    let root = std::fs::canonicalize(root).unwrap();
+    let path = root.join("test.txt");
+    std::fs::write(&path, "old\n").unwrap();
+    let cache = Arc::new(Mutex::new(ReadFileCache::default()));
+    let view = json!({"path":"test.txt", "offset":1, "limit":1});
+    let read = || {
+        execute_tool_with_cache("read_file", &view, &root, None, Some(&cache), None, None).unwrap()
+    };
+    assert!(read().contains("old"));
+    let mutation = mutation_preview::prepare_write_file(&root, "test.txt", "new\n").unwrap();
+    execute_tool_with_cache(
+        "write_file",
+        &json!({"path":"test.txt","content":"new\n"}),
+        &root,
+        None,
+        Some(&cache),
+        None,
+        Some(mutation),
+    )
+    .unwrap();
+    assert!(cache.lock().unwrap().files.is_empty());
+    assert!(read().contains("new"));
+    let signature = file_signature_from_metadata(&std::fs::metadata(&path).unwrap());
+    let mut cache = cache.lock().unwrap();
+    for n in 0..100 {
+        cache.record_window(
+            root.join(n.to_string()),
+            signature,
+            vec![(1, "x".repeat(64 * 1024))],
+            Some(1),
+        );
+        assert!(cache.files.len() <= ReadFileCache::MAX_FILES);
+        assert!(cache.accounted_bytes <= ReadFileCache::MAX_BYTES);
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -18556,6 +18666,16 @@ fn http_tool_blocks_local_and_internal_destinations_by_default() {
         std::env::set_var(HTTP_TOOL_ALLOW_PRIVATE_ENV, "1");
         std::env::set_var(HTTP_TOOL_ALLOW_LINK_LOCAL_ENV, "1");
     }
+    for ip in [
+        Ipv4Addr::new(100, 100, 100, 200).into(),
+        Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254).into(),
+    ] {
+        assert!(http_tool_blocked_ip_reason(ip).is_none());
+        unsafe { std::env::remove_var(HTTP_TOOL_ALLOW_PRIVATE_ENV) };
+        assert!(http_tool_blocked_ip_reason(ip).is_some());
+        unsafe { std::env::set_var(HTTP_TOOL_ALLOW_PRIVATE_ENV, "1") };
+    }
+
     for target in [
         "http://127.0.0.1:1/",
         "http://10.0.0.1/",
@@ -18585,6 +18705,21 @@ fn http_tool_blocks_local_and_internal_destinations_by_default() {
     restore_env_var(HTTP_TOOL_ALLOW_LINK_LOCAL_ENV, old_link_local);
     restore_env_var(HTTP_TOOL_ALLOW_LOOPBACK_ENV, old_loopback);
     restore_env_var(HTTP_TOOL_ALLOW_PRIVATE_ENV, old_private);
+}
+
+#[test]
+fn http_tool_checks_translated_addresses_and_rejects_special_prefixes() {
+    let _guard = EnvGuard::new(&[HTTP_TOOL_ALLOW_PRIVATE_ENV]);
+    unsafe { std::env::remove_var(HTTP_TOOL_ALLOW_PRIVATE_ENV) };
+    let reason = |ip: &str| http_tool_blocked_ip_reason(ip.parse().expect("IP fixture"));
+    assert_eq!(
+        reason("64:ff9b::c0a8:102"),
+        Some("IPv4-embedded IPv6 blocked address")
+    );
+    assert!(reason("64:ff9b::101:101").is_none());
+    assert!(reason("64:ff9b:1::1").is_some());
+    assert!(reason("100::1").is_some());
+    assert!(reason("198.18.0.1").is_some());
 }
 
 #[test]
@@ -19095,9 +19230,12 @@ async fn builtin_http_tool_decompresses_gzip_inside_text_read_cap() {
         let mut request = [0u8; 1024];
         let read = stream.read(&mut request).expect("read gzip request");
         let headers = String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
-        assert!(headers.contains("accept-encoding:"), "{headers}");
-        assert!(headers.contains("gzip"), "{headers}");
-        assert!(headers.contains("br"), "{headers}");
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.trim() == "accept-encoding: gzip"),
+            "{headers}"
+        );
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -29101,7 +29239,7 @@ fn usage_add_preserves_exact_cost_when_mixing_unpriced_nonzero_usage() {
 }
 
 #[test]
-fn usage_add_saturates_counts_and_drops_non_finite_cost() {
+fn usage_add_saturates_counts_and_cost_without_repricing() {
     let mut usage = Usage {
         input: u64::MAX,
         output: u64::MAX,
@@ -29123,7 +29261,9 @@ fn usage_add_saturates_counts_and_drops_non_finite_cost() {
     assert_eq!(usage.output, u64::MAX);
     assert_eq!(usage.cache_create, u64::MAX);
     assert_eq!(usage.cache_read, u64::MAX);
-    assert_eq!(usage.cost_usd, None);
+    assert_eq!(usage.cost_usd, Some(f64::MAX));
+    assert_eq!(usage.estimated_cost_usd(), f64::MAX);
+    assert!(usage.is_valid());
 }
 
 #[test]
@@ -31882,6 +32022,34 @@ fn anthropic_web_reauth_keeps_existing_oauth_until_replacement_succeeds() -> Res
     restore_env_var("DEXT_SKIP_BROWSER_OPEN", old_skip_browser);
     let _ = std::fs::remove_dir_all(&root);
     result
+}
+
+#[test]
+fn chatgpt_web_reauth_keeps_existing_credential_until_replacement() -> Result<()> {
+    let _env = EnvGuard::new(&["DEXT_HOME", "DEXT_SKIP_BROWSER_OPEN"]);
+    let root = temp_test_dir("chatgpt-web-reauth");
+    let _cleanup = RemoveDirOnDrop(root.clone());
+    unsafe {
+        std::env::set_var("DEXT_HOME", &root);
+        std::env::set_var("DEXT_SKIP_BROWSER_OPEN", "1");
+    }
+    let mut store = AuthStore::default();
+    store.providers.insert(
+        "chatgpt".into(),
+        StoredCredential::OAuth {
+            access_token: "fixture-access".into(),
+            refresh_token: Some("fixture-refresh".into()),
+            expires_at: Some(4_102_444_800),
+        },
+    );
+    save_auth_store(&store)?;
+    let login = login_provider(Some("chatgpt"), Some("web"), false)?;
+    assert!(login.awaiting_credentials);
+    assert!(cancel_pending_oauth_login());
+    assert!(
+        matches!(load_auth_store()?.providers.get("chatgpt"), Some(StoredCredential::OAuth { access_token, .. }) if access_token == "fixture-access")
+    );
+    Ok(())
 }
 
 #[test]

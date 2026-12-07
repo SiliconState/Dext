@@ -291,8 +291,12 @@ impl Drop for ChildProcessTree {
 
 #[cfg(unix)]
 fn signal_process_group(pid: u32, signal: libc::c_int) {
-    let pgid = -(pid as libc::pid_t);
-    unsafe {
-        let _ = libc::kill(pgid, signal);
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return;
+    };
+    if pid > 1 {
+        unsafe {
+            let _ = libc::kill(-pid, signal);
+        }
     }
 }

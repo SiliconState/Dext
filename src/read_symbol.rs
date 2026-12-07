@@ -153,7 +153,15 @@ pub(crate) fn read(
             let window = if let Some(index) = rust_index.as_ref() {
                 index.symbol_window(content, &starts, symbol, context)?
             } else {
-                generic_symbol_window(content, &starts, symbol, context)
+                let python = std::path::Path::new(display_path)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ["py", "pyi", "pyw"]
+                            .iter()
+                            .any(|kind| ext.eq_ignore_ascii_case(kind))
+                    });
+                generic_symbol_window(content, &starts, symbol, context, python)
                     .map(|window| (window, false))
             };
             let Some((window, incomplete)) = window else {
@@ -705,44 +713,63 @@ fn generic_symbol_window(
     starts: &[usize],
     symbol: &str,
     context: usize,
+    python_source: bool,
 ) -> Option<(usize, usize)> {
     let index = (0..starts.len()).find(|index| {
         source_line(content, starts, *index).is_some_and(|line| declaration(line, symbol))
     })?;
     let header = source_line(content, starts, index)?;
     let indentation = |line: &str| line.len() - line.trim_start().len();
-    let indentation_sensitive = header.trim_end().ends_with(':');
+    let python = python_source
+        && ["def", "class"]
+            .iter()
+            .any(|kind| keyword(strip_qualifiers(header), kind).is_some());
     let mut end = index;
-    let mut braces = 0i32;
-    let mut opened = false;
+    let mut braces = 0usize;
+    let mut delimiters = 0usize;
+    let mut body = false;
+    let mut continued = false;
+    let mut lex = SignatureScan::default();
     for line_index in index..starts.len() {
         let line = source_line(content, starts, line_index)?;
-        if indentation_sensitive && line_index > index {
-            if line.trim().is_empty() {
+        if python && body && delimiters == 0 && lex.quote.is_none() && !continued {
+            let trimmed = line.trim_start();
+            // Only logical code lines contribute to Python's indentation stack.
+            if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
             if indentation(line) <= indentation(header) {
                 break;
             }
-            end = line_index;
-            continue;
         }
-        for byte in line.bytes() {
+        let mut last_code_byte = None;
+        for byte in lex.code_bytes(line, python) {
+            last_code_byte = Some(byte);
             match byte {
-                b'{' => {
+                b'(' | b'[' => delimiters += 1,
+                b'{' if python => delimiters += 1,
+                b')' | b']' => delimiters = delimiters.saturating_sub(1),
+                b'}' if python => delimiters = delimiters.saturating_sub(1),
+                b':' if python && delimiters == 0 => body = true,
+                b'{' if !python => {
                     braces += 1;
-                    opened = true;
+                    body = true;
                 }
-                b'}' => braces -= 1,
+                b'}' if !python => braces = braces.saturating_sub(1),
                 _ => {}
             }
         }
-        end = line_index;
-        if opened && braces <= 0 {
+        continued = python && last_code_byte == Some(b'\\') && line.ends_with('\\');
+        if !body
+            && delimiters == 0
+            && lex.quote.is_none()
+            && line_index > index
+            && line.trim().is_empty()
+        {
             break;
         }
-        if !opened && line_index > index && line.trim().is_empty() {
-            end = line_index - 1;
+        end = line_index;
+        if !python && body && braces == 0 {
             break;
         }
     }
@@ -765,33 +792,89 @@ fn paragraph_window(content: &str, starts: &[usize], target: usize) -> (usize, u
     (start, end)
 }
 
-fn declaration(line: &str, symbol: &str) -> bool {
-    let mut text = strip_qualifiers(line);
-    if let Some(rest) = keyword(text, "const").and_then(|rest| keyword(rest, "fn")) {
-        text = rest;
-    } else {
-        for candidate in [
-            "fn",
-            "struct",
-            "enum",
-            "trait",
-            "type",
-            "mod",
-            "class",
-            "def",
-            "func",
-            "function",
-            "interface",
-            "const",
-            "static",
-        ] {
-            if let Some(rest) = keyword(text, candidate) {
-                text = rest;
-                break;
+#[derive(Default)]
+struct SignatureScan {
+    quote: Option<(u8, bool)>,
+    block_comment: bool,
+}
+
+impl SignatureScan {
+    fn code_bytes<'a>(&'a mut self, line: &'a str, python: bool) -> impl Iterator<Item = u8> + 'a {
+        let mut bytes = line.bytes().peekable();
+        std::iter::from_fn(move || {
+            while let Some(byte) = bytes.next() {
+                if self.block_comment {
+                    if byte == b'*' && bytes.next_if_eq(&b'/').is_some() {
+                        self.block_comment = false;
+                    }
+                } else if let Some((quote, triple)) = self.quote {
+                    if byte == b'\\' {
+                        bytes.next();
+                    } else if byte == quote
+                        && (!triple
+                            || (bytes.peek() == Some(&quote)
+                                && bytes.clone().nth(1) == Some(quote)))
+                    {
+                        if triple {
+                            bytes.next();
+                            bytes.next();
+                        }
+                        self.quote = None;
+                    }
+                } else {
+                    match byte {
+                        b'\'' | b'"' | b'`' => {
+                            let triple = python
+                                && byte != b'`'
+                                && bytes.peek() == Some(&byte)
+                                && bytes.clone().nth(1) == Some(byte);
+                            if triple {
+                                bytes.next();
+                                bytes.next();
+                            }
+                            self.quote = Some((byte, triple));
+                        }
+                        b'#' if python => return None,
+                        b'/' if !python && bytes.next_if_eq(&b'/').is_some() => return None,
+                        b'/' if !python && bytes.next_if_eq(&b'*').is_some() => {
+                            self.block_comment = true
+                        }
+                        _ => return Some(byte),
+                    }
+                }
             }
-        }
+            None
+        })
     }
-    identifier(text).is_some_and(|name| clean_name(name) == symbol)
+}
+
+fn declaration(line: &str, symbol: &str) -> bool {
+    let text = strip_qualifiers(line);
+    let rest = keyword(text, "const")
+        .and_then(|rest| keyword(rest, "fn"))
+        .or_else(|| {
+            [
+                "fn",
+                "struct",
+                "enum",
+                "trait",
+                "type",
+                "mod",
+                "class",
+                "def",
+                "func",
+                "function",
+                "interface",
+                "const",
+                "static",
+                "let",
+                "var",
+            ]
+            .into_iter()
+            .find_map(|candidate| keyword(text, candidate))
+        });
+    rest.and_then(identifier)
+        .is_some_and(|name| clean_name(name) == symbol)
 }
 
 fn strip_qualifiers(mut text: &str) -> &str {
@@ -1107,6 +1190,50 @@ impl Second { fn new() { /* } */ } }
         .unwrap();
         assert!(output.contains("second()"), "{output}");
         assert!(!output.contains("other()"), "{output}");
+    }
+
+    #[test]
+    fn generic_symbol_ignores_calls_and_honors_signature_boundaries() {
+        let python = "target(123)\ntarget = fallback\ndef target(\n    value: str = \"a:b\",\n\n) -> str:\n    return value\nnext_call()\n";
+        let output = read(
+            python,
+            "example.py",
+            false,
+            Selector::Symbol("target"),
+            0,
+            4096,
+        )
+        .unwrap();
+        assert!(output.contains("return value"), "{output}");
+        assert!(
+            !output.contains("target(123)") && !output.contains("next_call()"),
+            "{output}"
+        );
+        let js = "target();\nfunction target() {\n  /* } */\n  const text = '}';\n  return text;\n}\nnextCall();\n";
+        let output = read(js, "example.js", false, Selector::Symbol("target"), 0, 4096).unwrap();
+        assert!(output.contains("return text"), "{output}");
+        assert!(
+            !output.contains("target();") && !output.contains("nextCall();"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn python_symbol_body_uses_logical_indentation() {
+        let source = "class Example:\n    async def target(self):\n        text = '''\nunindented string, including ' and a brace }\n'''\n        first(\n            text,\n)\n# comment\n        return second()\n    def next_method(self):\n        pass\n";
+        let output = read(
+            source,
+            "example.py",
+            false,
+            Selector::Symbol("target"),
+            0,
+            4096,
+        )
+        .unwrap();
+        assert!(output.contains("unindented string"), "{output}");
+        assert!(output.contains("# comment"), "{output}");
+        assert!(output.contains("return second()"), "{output}");
+        assert!(!output.contains("next_method"), "{output}");
     }
 
     #[test]

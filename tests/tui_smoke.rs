@@ -1096,8 +1096,7 @@ fn tui_path_picker_inserts_without_submitting_and_preserves_draft_on_cancel() {
         Duration::from_secs(5),
     );
     pty.write_all_retry(b"check ").expect("type draft");
-    pty.write_all_retry(b"\x10")
-        .expect("open picker with Ctrl+P");
+    pty.write_all_retry(b"@").expect("open picker with @");
     assert_visible(
         &mut pty,
         &mut child,
