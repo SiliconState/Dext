@@ -14150,8 +14150,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             };
             use std::io::Read as _;
+            // Darwin does not support SO_RCVTIMEO on these local sockets. The
+            // reaped child owned the only writer, so drain without blocking.
+            read.set_nonblocking(true).unwrap();
             let mut output = String::new();
-            read.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
             read.read_to_string(&mut output).unwrap();
             assert_eq!(status.code(), Some(code), "{mode}: {output:?}");
             let after = |needle| {
