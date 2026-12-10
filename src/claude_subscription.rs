@@ -270,6 +270,8 @@ pub(crate) fn transform_body(
     if object.contains_key("metadata") {
         anyhow::bail!("Claude subscription request already contains metadata");
     }
+    validate_checksum_fields(object)?;
+    drop(parsed);
     let (_, _, system_start, system_end) = top_level_member(&serialized_body, "system")
         .context("Claude subscription request is missing system")?;
     let existing_system = &serialized_body[system_start..system_end];
@@ -314,7 +316,7 @@ pub(crate) fn transform_body(
         serialized_body.splice(closing..closing, suffix);
     }
 
-    patch_cch(serialized_body, &billing_text)
+    patch_validated_cch(serialized_body, &billing_text)
 }
 
 fn top_level_member(bytes: &[u8], key: &str) -> Option<(usize, usize, usize, usize)> {
@@ -392,7 +394,8 @@ fn top_level_member(bytes: &[u8], key: &str) -> Option<(usize, usize, usize, usi
     None
 }
 
-pub(crate) fn patch_cch(serialized_body: Vec<u8>, billing_text: &str) -> Result<Vec<u8>> {
+#[cfg(test)]
+fn patch_cch(serialized_body: Vec<u8>, billing_text: &str) -> Result<Vec<u8>> {
     let parsed: Value = serde_json::from_slice(&serialized_body)
         .context("Claude subscription request must be a JSON object")?;
     let object = parsed
@@ -408,13 +411,21 @@ pub(crate) fn patch_cch(serialized_body: Vec<u8>, billing_text: &str) -> Result<
     if first_text != billing_text || !billing_text.contains(CCH_PLACEHOLDER) {
         anyhow::bail!("Claude subscription request has an invalid billing system block");
     }
+    validate_checksum_fields(object)?;
+    patch_validated_cch(serialized_body, billing_text)
+}
+
+fn validate_checksum_fields(object: &serde_json::Map<String, Value>) -> Result<()> {
     if object.get("model").and_then(Value::as_str).is_none() {
         anyhow::bail!("Claude subscription request is missing model");
     }
     if !object.get("max_tokens").is_some_and(Value::is_number) {
         anyhow::bail!("Claude subscription request has an invalid max_tokens");
     }
+    Ok(())
+}
 
+fn patch_validated_cch(mut serialized_body: Vec<u8>, billing_text: &str) -> Result<Vec<u8>> {
     let (_, _, model_start, model_end) = top_level_member(&serialized_body, "model")
         .context("Claude subscription request is missing model")?;
     let (max_start, max_end, _, _) = top_level_member(&serialized_body, "max_tokens")
@@ -429,22 +440,20 @@ pub(crate) fn patch_cch(serialized_body: Vec<u8>, billing_text: &str) -> Result<
         normalized.splice(start..end, replacement.iter().copied());
     }
     let checksum = xxhash64(&normalized, CCH_SEED) & 0x000f_ffff;
-    let patched_text = billing_text.replace(CCH_PLACEHOLDER, &format!("cch={checksum:05x}"));
-
     let billing_json = serde_json::to_string(billing_text)?;
-    let patched_json = serde_json::to_string(&patched_text)?;
-    let marker = format!("\"system\":[{{\"type\":\"text\",\"text\":{billing_json}");
-    let marker_start = serialized_body
-        .windows(marker.len())
-        .position(|window| window == marker.as_bytes())
-        .context("Claude subscription billing block is not first")?;
-    let value_start = marker_start + marker.len() - billing_json.len();
-    let value_end = value_start + billing_json.len();
-    let mut patched = Vec::with_capacity(serialized_body.len());
-    patched.extend_from_slice(&serialized_body[..value_start]);
-    patched.extend_from_slice(patched_json.as_bytes());
-    patched.extend_from_slice(&serialized_body[value_end..]);
-    Ok(patched)
+    let (_, _, system_start, system_end) = top_level_member(&serialized_body, "system")
+        .context("Claude subscription request is missing system")?;
+    let marker = format!("[{{\"type\":\"text\",\"text\":{billing_json}");
+    if !serialized_body[system_start..system_end].starts_with(marker.as_bytes()) {
+        anyhow::bail!("Claude subscription billing block is not first");
+    }
+    let placeholder = marker
+        .find(CCH_PLACEHOLDER)
+        .context("Claude subscription billing block is missing its checksum placeholder")?;
+    let start = system_start + placeholder;
+    serialized_body[start..start + CCH_PLACEHOLDER.len()]
+        .copy_from_slice(format!("cch={checksum:05x}").as_bytes());
+    Ok(serialized_body)
 }
 
 #[cfg(test)]

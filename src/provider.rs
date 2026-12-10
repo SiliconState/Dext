@@ -23,6 +23,7 @@ pub(crate) enum ApiProvider {
     Anthropic,
     OpenAi,
     ChatGpt,
+    Agy,
 }
 
 impl serde::Serialize for ApiProvider {
@@ -38,6 +39,7 @@ impl<'de> serde::Deserialize<'de> for ApiProvider {
             "openai" | "openai-compatible" | "ollama" | "llama" | "llama.cpp" | "local"
             | "deepseek" => Self::OpenAi,
             "chatgpt" | "openai-codex" | "codex" | "codex-openai" => Self::ChatGpt,
+            "agy" | "agy-acp" | "antigravity" | "acp" | "acp-stdio" => Self::Agy,
             _ => Self::Anthropic,
         })
     }
@@ -54,6 +56,7 @@ impl ApiProvider {
             "openai" | "openai-compatible" | "ollama" | "llama" | "llama.cpp" | "local"
             | "deepseek" => Self::OpenAi,
             "chatgpt" | "openai-codex" | "codex" | "codex-openai" => Self::ChatGpt,
+            "agy" | "agy-acp" | "antigravity" | "acp" | "acp-stdio" => Self::Agy,
             "anthropic" | "claude" | "glm" | "zai" => Self::Anthropic,
             _ => {
                 let base = std::env::var("ANTHROPIC_BASE_URL")
@@ -78,6 +81,7 @@ impl ApiProvider {
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
             Self::ChatGpt => "chatgpt",
+            Self::Agy => "agy",
         }
     }
 }
@@ -96,6 +100,8 @@ pub(crate) enum RequestContract {
     OpenAiResponses,
     #[serde(rename = "chatgpt-responses", alias = "chatgpt", alias = "codex")]
     ChatGptResponses,
+    #[serde(rename = "acp-stdio", alias = "agy-acp", alias = "agy", alias = "acp")]
+    AcpStdio,
 }
 
 impl RequestContract {
@@ -104,6 +110,7 @@ impl RequestContract {
             ApiProvider::Anthropic => Self::AnthropicMessages,
             ApiProvider::OpenAi => Self::OpenAiChatCompletions,
             ApiProvider::ChatGpt => Self::ChatGptResponses,
+            ApiProvider::Agy => Self::AcpStdio,
         }
     }
 
@@ -112,6 +119,7 @@ impl RequestContract {
             Self::AnthropicMessages => ApiProvider::Anthropic,
             Self::OpenAiChatCompletions | Self::OpenAiResponses => ApiProvider::OpenAi,
             Self::ChatGptResponses => ApiProvider::ChatGpt,
+            Self::AcpStdio => ApiProvider::Agy,
         }
     }
 
@@ -125,6 +133,7 @@ impl RequestContract {
             Self::OpenAiChatCompletions => "openai-chat-completions",
             Self::OpenAiResponses => "openai-responses",
             Self::ChatGptResponses => "chatgpt-responses",
+            Self::AcpStdio => "acp-stdio",
         }
     }
 }
@@ -417,6 +426,7 @@ pub(crate) fn canonical_provider_id(raw: &str) -> String {
         "claude" => "anthropic".to_string(),
         "kimi-code" | "kimi-coding" | "kimi-membership" => "kimi".to_string(),
         "llama" | "llama.cpp" | "llamacpp" | "qwen" => "local".to_string(),
+        "agy-acp" | "antigravity" | "acp" => "agy".to_string(),
         other => other.to_string(),
     }
 }
@@ -552,10 +562,13 @@ fn openai_responses_model_specs(
     specs
 }
 
-fn model_has_family_fragment(model: &str, fragments: &[&str]) -> bool {
+pub(crate) fn model_has_family_fragment(model: &str, fragments: &[&str]) -> bool {
     let model = model.trim().to_ascii_lowercase();
     let model = model.rsplit('/').next().unwrap_or(&model);
-    let model = model.strip_prefix("claude-").unwrap_or(model);
+    let model = model
+        .strip_prefix("claude-")
+        .unwrap_or(model)
+        .trim_end_matches("[1m]");
     fragments.iter().any(|fragment| {
         model
             .strip_prefix(fragment)
@@ -621,7 +634,7 @@ pub(crate) fn deepseek_model_pricing(model: &str) -> Option<ModelPricing> {
 fn builtin_model_pricing(provider_id: &str, model: &str) -> Option<ModelPricing> {
     let model = model.to_ascii_lowercase();
     match canonical_provider_id(provider_id).as_str() {
-        "local" | "kimi" => Some(model_pricing(0.0, 0.0, 0.0, 0.0)),
+        "local" | "kimi" | "agy" => Some(model_pricing(0.0, 0.0, 0.0, 0.0)),
         "glm" if model.trim_end_matches("[1m]") == "glm-5.3-flash" => {
             Some(model_pricing(0.15, 0.5, 0.03, 0.0))
         }
@@ -742,11 +755,12 @@ fn hydrate_builtin_model_specs(profiles: &mut [ProviderProfile]) {
                     RequestContract::AnthropicMessages
                         | RequestContract::OpenAiResponses
                         | RequestContract::ChatGptResponses
+                        | RequestContract::AcpStdio
                 ) || provider_id == "openai",
             ),
             prompt_cache: Some(matches!(
                 provider_id.as_str(),
-                "anthropic" | "openai" | "chatgpt" | "deepseek" | "local"
+                "anthropic" | "openai" | "chatgpt" | "deepseek" | "local" | "agy"
             )),
         };
         if provider_id == "glm" {
@@ -1242,6 +1256,109 @@ pub(crate) fn built_in_provider_profiles() -> Vec<ProviderProfile> {
             model_defaults: ModelSpec::default(),
             model_specs: HashMap::new(),
         },
+        ProviderProfile {
+            id: "agy".to_string(),
+            builtin: Some(crate::agy_acp::AGY_BUILTIN_PROFILE_MARKER.to_string()),
+            display_name: "Antigravity (agy)".to_string(),
+            api_provider: ApiProvider::Agy,
+            base_url: crate::agy_acp::AGY_DEFAULT_BASE_URL.to_string(),
+            default_model: crate::agy_acp::AGY_DEFAULT_MODEL.to_string(),
+            models: vec![
+                "gemini-4-neon".to_string(),
+                "gemini-4-carbon".to_string(),
+                "gemini-4-hydrogen".to_string(),
+                "gemini-pro-orchestrator-neon".to_string(),
+                "gemini-pro-orchestrator".to_string(),
+                "gemini-pro-orchestrator-argon".to_string(),
+            ],
+            env_vars: Vec::new(),
+            requires_api_key: false,
+            login_url: None,
+            oauth_flow: None,
+            notes: Some(
+                "Antigravity CLI via official `agy acp --stdio` bridge with Dext's loopback MCP tool server. Uses your existing `agy` sign-in (`agy acp --login` if needed); set DEXT_AGY_PATH to override the binary. Antigravity-hosted Claude models can also be selected with `/model agy/claude-opus-5-5` or `/model agy/claude-sonnet-5-5`."
+                    .to_string(),
+            ),
+            context_window: Some(1_048_576),
+            model_context_windows: HashMap::new(),
+            model_effort_levels: HashMap::new(),
+            request_contract: Some(RequestContract::AcpStdio),
+            model_aliases: HashMap::from([
+                ("neon".to_string(), "gemini-4-neon".to_string()),
+                ("carbon".to_string(), "gemini-4-carbon".to_string()),
+                ("hydrogen".to_string(), "gemini-4-hydrogen".to_string()),
+                ("agy-claude-opus-5-5".to_string(), "claude-opus-5-5".to_string()),
+                (
+                    "agy-claude-sonnet-5-5".to_string(),
+                    "claude-sonnet-5-5".to_string(),
+                ),
+            ]),
+            model_defaults: ModelSpec {
+                context_window: Some(1_048_576),
+                max_output_tokens: Some(65_536),
+                effort_levels: ["low", "medium", "high", "xhigh"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                reasoning_modes: Vec::new(),
+                capabilities: ModelCapabilities {
+                    tools: Some(true),
+                    reasoning: Some(true),
+                    image_input: Some(true),
+                    prompt_cache: Some(true),
+                },
+                pricing: Some(model_pricing(0.0, 0.0, 0.0, 0.0)),
+            },
+            model_specs: {
+                let agy_spec = |levels: &[&str]| ModelSpec {
+                    context_window: Some(1_048_576),
+                    max_output_tokens: Some(65_536),
+                    effort_levels: levels.iter().map(|s| (*s).to_string()).collect(),
+                    reasoning_modes: Vec::new(),
+                    capabilities: ModelCapabilities {
+                        tools: Some(true),
+                        reasoning: Some(true),
+                        image_input: Some(true),
+                        prompt_cache: Some(true),
+                    },
+                    pricing: Some(model_pricing(0.0, 0.0, 0.0, 0.0)),
+                };
+                HashMap::from([
+                    (
+                        "gemini-4-neon".to_string(),
+                        agy_spec(&["low", "medium", "high", "xhigh"]),
+                    ),
+                    (
+                        "gemini-4-carbon".to_string(),
+                        agy_spec(&["low", "medium", "high"]),
+                    ),
+                    (
+                        "gemini-4-hydrogen".to_string(),
+                        agy_spec(&["low", "medium", "high", "xhigh"]),
+                    ),
+                    (
+                        "gemini-pro-orchestrator-neon".to_string(),
+                        agy_spec(&["low", "medium", "high", "xhigh"]),
+                    ),
+                    (
+                        "gemini-pro-orchestrator".to_string(),
+                        agy_spec(&["low", "medium", "high"]),
+                    ),
+                    (
+                        "gemini-pro-orchestrator-argon".to_string(),
+                        agy_spec(&["low", "medium", "high"]),
+                    ),
+                    (
+                        "claude-opus-5-5".to_string(),
+                        agy_spec(&["low", "medium", "high"]),
+                    ),
+                    (
+                        "claude-sonnet-5-5".to_string(),
+                        agy_spec(&["low", "medium", "high"]),
+                    ),
+                ])
+            },
+        },
     ];
     hydrate_builtin_model_specs(&mut profiles);
     profiles
@@ -1361,22 +1478,65 @@ pub(crate) fn parse_llama_context_window(value: &Value) -> Option<u64> {
     best.map(|(_, tokens)| tokens)
 }
 
-fn provider_blocking_http_client_builder() -> reqwest::blocking::ClientBuilder {
-    reqwest::blocking::Client::builder()
-        .no_gzip()
-        .no_brotli()
-        .http1_only()
+fn provider_async_http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().no_gzip().http1_only()
 }
 
-fn fetch_llama_context_window(client: &reqwest::blocking::Client, base_url: &str) -> Option<u64> {
-    for path in LLAMA_CONTEXT_DISCOVERY_PATHS {
-        let Ok(resp) = client.get(llama_endpoint_url(base_url, path)).send() else {
+fn run_provider_future<F, T>(future: F) -> Result<T>
+where
+    F: std::future::Future<Output = T> + Send,
+    T: Send,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        match handle.runtime_flavor() {
+            tokio::runtime::RuntimeFlavor::MultiThread => {
+                Ok(tokio::task::block_in_place(|| handle.block_on(future)))
+            }
+            _ => std::thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .context("build provider HTTP runtime")?;
+                        Ok(runtime.block_on(future))
+                    })
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("provider HTTP helper thread panicked"))?
+            }),
+        }
+    } else {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("build provider HTTP runtime")?;
+        Ok(runtime.block_on(future))
+    }
+}
+
+async fn fetch_llama_context_window(client: &reqwest::Client, base_url: &str) -> Option<u64> {
+    const LLAMA_CONTEXT_RESPONSE_MAX_BYTES: usize = 512 * 1024;
+    'endpoint: for path in LLAMA_CONTEXT_DISCOVERY_PATHS {
+        let Ok(mut resp) = client.get(llama_endpoint_url(base_url, path)).send().await else {
             continue;
         };
         if !resp.status().is_success() {
             continue;
         }
-        let Ok(json) = resp.json::<Value>() else {
+        let mut bytes = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk))
+                    if bytes.len().saturating_add(chunk.len())
+                        <= LLAMA_CONTEXT_RESPONSE_MAX_BYTES =>
+                {
+                    bytes.extend_from_slice(&chunk)
+                }
+                Ok(None) => break,
+                _ => continue 'endpoint,
+            }
+        }
+        let Ok(json) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
         if let Some(tokens) = parse_llama_context_window(&json) {
@@ -1410,18 +1570,14 @@ pub(crate) fn refresh_local_llama_context_window(
     }
 
     let base_url = base_url.to_string();
-    let tokens = std::thread::Builder::new()
-        .name("dext-local-context-probe".to_string())
-        .spawn(move || {
-            let client = provider_blocking_http_client_builder()
-                .timeout(LLAMA_CONTEXT_DISCOVERY_TIMEOUT)
-                .build()
-                .ok()?;
-            fetch_llama_context_window(&client, &base_url)
-        })
-        .ok()?
-        .join()
-        .ok()??;
+    let tokens = run_provider_future(async move {
+        let client = provider_async_http_client_builder()
+            .timeout(LLAMA_CONTEXT_DISCOVERY_TIMEOUT)
+            .build()
+            .ok()?;
+        fetch_llama_context_window(&client, &base_url).await
+    })
+    .ok()??;
     if let Ok(mut cache) = local_llama_cache().lock() {
         cache.insert(endpoint_key, tokens);
     }
@@ -1452,6 +1608,9 @@ pub(crate) fn normalize_provider_profile(mut profile: ProviderProfile) -> Option
         }
         ("anthropic", Some(ANTHROPIC_BUILTIN_PROFILE_MARKER)) => {
             Some(ANTHROPIC_BUILTIN_PROFILE_MARKER.to_string())
+        }
+        ("agy", Some(crate::agy_acp::AGY_BUILTIN_PROFILE_MARKER)) => {
+            Some(crate::agy_acp::AGY_BUILTIN_PROFILE_MARKER.to_string())
         }
         _ => None,
     };
@@ -1484,6 +1643,7 @@ pub(crate) fn normalize_provider_profile(mut profile: ProviderProfile) -> Option
         profile.default_model = match (request_contract_for_profile(&profile), profile.id.as_str())
         {
             (RequestContract::ChatGptResponses, _) => CHATGPT_DEFAULT_MODEL,
+            (RequestContract::AcpStdio, _) => crate::agy_acp::AGY_DEFAULT_MODEL,
             (_, "local") => DEFAULT_LOCAL_MODEL,
             _ => "glm-5.2[1m]",
         }
@@ -2233,40 +2393,6 @@ fn normalize_auth_store(mut store: AuthStore) -> AuthStore {
     store
 }
 
-#[cfg(test)]
-#[test]
-fn auth_store_normalization_prefers_canonical_id_over_aliases() {
-    let normalized = normalize_auth_store(AuthStore {
-        version: AUTH_STORE_VERSION,
-        providers: HashMap::from([
-            (
-                "codex".to_string(),
-                StoredCredential::ApiKey {
-                    key: "alias-key".to_string(),
-                },
-            ),
-            (
-                "ChatGPT".to_string(),
-                StoredCredential::ApiKey {
-                    key: "canonical-key".to_string(),
-                },
-            ),
-            (
-                "openai-codex".to_string(),
-                StoredCredential::ApiKey {
-                    key: "second-alias-key".to_string(),
-                },
-            ),
-        ]),
-    });
-
-    assert_eq!(normalized.providers.len(), 1);
-    assert!(matches!(
-        normalized.providers.get("chatgpt"),
-        Some(StoredCredential::ApiKey { key }) if key == "canonical-key"
-    ));
-}
-
 fn auth_store_declared_version(raw: &Value) -> Result<Option<u32>> {
     if raw.get("providers").is_none() && raw.get("version").is_none() {
         return Ok(None);
@@ -2509,9 +2635,11 @@ pub(crate) fn save_auth_store(store: &AuthStore) -> Result<()> {
 }
 
 pub(crate) fn is_env_var_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    let mut chars = s.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
 pub(crate) fn command_secret_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
@@ -2545,12 +2673,17 @@ pub(crate) fn resolve_secret_reference(spec: &str) -> Option<String> {
         return secret;
     }
 
-    if is_env_var_token(trimmed)
-        && let Ok(v) = std::env::var(trimmed)
-    {
-        let val = v.trim().to_string();
-        if !val.is_empty() {
-            return Some(val);
+    if is_env_var_token(trimmed) {
+        if let Ok(v) = std::env::var(trimmed) {
+            let val = v.trim().to_string();
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+        // Treat explicit ENV_VAR_NAME references (containing '_') as missing
+        // rather than transmitting the variable name as a literal API key.
+        if trimmed.contains('_') {
+            return None;
         }
     }
 
@@ -2991,18 +3124,20 @@ pub(crate) fn resolve_provider_model(profile: &ProviderProfile) -> String {
             if force || compatible {
                 return t;
             }
-            if !force
-                && !compatible
-                && request_contract_for_profile(profile).api_provider() == ApiProvider::OpenAi
-                && !profile.requires_api_key
-            {
-                let looks_local = is_local_llama_provider(
-                    &profile.id,
-                    request_contract_for_profile(profile).api_provider(),
-                    &profile.base_url,
-                );
-                if looks_local {
+            if !force && !compatible && !profile.requires_api_key {
+                let contract = request_contract_for_profile(profile);
+                if contract == RequestContract::AcpStdio {
                     return t;
+                }
+                if contract.api_provider() == ApiProvider::OpenAi {
+                    let looks_local = is_local_llama_provider(
+                        &profile.id,
+                        contract.api_provider(),
+                        &profile.base_url,
+                    );
+                    if looks_local {
+                        return t;
+                    }
                 }
             }
         }
@@ -3028,6 +3163,9 @@ pub(crate) fn resolve_provider_base_url(profile: &ProviderProfile) -> String {
             }
         }
         ApiProvider::ChatGpt => {}
+        ApiProvider::Agy => {
+            return crate::agy_acp::resolve_agy_base_url(&profile.base_url);
+        }
         ApiProvider::Anthropic => {
             if let Ok(v) = std::env::var("ANTHROPIC_BASE_URL") {
                 let t = v.trim().trim_end_matches('/').to_string();
@@ -3074,6 +3212,7 @@ pub(crate) fn provider_request_url(base_url: &str, contract: RequestContract) ->
                 format!("{base}/v1/messages")
             }
         }
+        RequestContract::AcpStdio => base.to_string(),
     }
 }
 
@@ -3108,26 +3247,33 @@ impl ProviderRequestBody {
             });
         }
         // The Codex edge returns an upstream 503 for wire bodies over 1 MiB,
-        // including whitespace-only padding. Compress without changing JSON.
-        let check_size = |size: usize| {
-            if size > CHATGPT_REQUEST_WIRE_LIMIT {
-                anyhow::bail!(
-                    "ChatGPT request exceeds the {CHATGPT_REQUEST_WIRE_LIMIT}-byte wire limit even with gzip (JSON: {json_bytes} bytes). No request was sent. Use /compact or send fewer/smaller images; restarting or retrying the same history will not reduce its size."
-                );
+        // including whitespace-only padding. Compress without changing JSON;
+        // try fast compression first and fall back to default level 6 if a
+        // near-boundary body barely misses the wire cap.
+        let compress_with = |level: flate2::Compression| -> Result<Option<Vec<u8>>> {
+            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
+            for chunk in json.chunks(64 * 1024) {
+                interrupted()?;
+                encoder
+                    .write_all(chunk)
+                    .context("encoding ChatGPT request as gzip")?;
+                if encoder.get_ref().len() > CHATGPT_REQUEST_WIRE_LIMIT {
+                    return Ok(None);
+                }
             }
-            Ok(())
-        };
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        for chunk in json.chunks(64 * 1024) {
+            let bytes = encoder.finish().context("finishing ChatGPT request gzip")?;
             interrupted()?;
-            encoder
-                .write_all(chunk)
-                .context("encoding ChatGPT request as gzip")?;
-            check_size(encoder.get_ref().len())?;
-        }
-        let bytes = encoder.finish().context("finishing ChatGPT request gzip")?;
-        interrupted()?;
-        check_size(bytes.len())?;
+            Ok((bytes.len() <= CHATGPT_REQUEST_WIRE_LIMIT).then_some(bytes))
+        };
+        let bytes = match compress_with(flate2::Compression::fast())? {
+            Some(bytes) => bytes,
+            None => match compress_with(flate2::Compression::default())? {
+                Some(bytes) => bytes,
+                None => anyhow::bail!(
+                    "ChatGPT request exceeds the {CHATGPT_REQUEST_WIRE_LIMIT}-byte wire limit even with gzip (JSON: {json_bytes} bytes). No request was sent. Use /compact or send fewer/smaller images; restarting or retrying the same history will not reduce its size."
+                ),
+            },
+        };
         Ok(Self {
             bytes: bytes.into(),
             json_bytes,
@@ -3442,6 +3588,9 @@ pub(crate) fn apply_provider_headers(
             }
             req
         }
+        ApiProvider::Agy => {
+            anyhow::bail!("agy uses ACP stdio transport and does not send HTTP provider headers")
+        }
         ApiProvider::Anthropic => {
             let mut req = req.header("anthropic-version", ANTHROPIC_API_VERSION);
             if anthropic_subscription {
@@ -3581,7 +3730,31 @@ pub(crate) fn resolve_runtime_provider(
     // backend returns HTTP 400 "The '<model>' model is not supported when
     // using Codex with a ChatGPT account." on the first turn after the stale
     // save.
-    if selected.is_none() {
+    let env_provider_override = ["DEXT_PROVIDER", "DEXT_PROFILE", "DEXT_API_PROVIDER"]
+        .into_iter()
+        .any(|name| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        });
+    let provider_model_env = format!(
+        "DEXT_MODEL_{}",
+        canonical_provider_id(&profile.id)
+            .replace('-', "_")
+            .to_ascii_uppercase()
+    );
+    let env_model_override = ["DEXT_MODEL", provider_model_env.as_str()]
+        .into_iter()
+        .any(|name| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        });
+    if selected.is_none()
+        && !env_provider_override
+        && !env_model_override
+        && profile.requires_api_key
+    {
         let builtins = built_in_provider_profiles();
         let active_canonical = canonical_provider_id(&profile.id);
         let owned_by_active = builtins
@@ -3624,6 +3797,27 @@ pub(crate) fn resolve_runtime_provider(
     }
 
     let base_url = resolve_provider_base_url(&profile);
+    if request_contract_for_profile(&profile) == RequestContract::AcpStdio {
+        let available = crate::agy_acp::agy_binary_available();
+        if !available && require_credentials {
+            anyhow::bail!(
+                "agy CLI binary not found on PATH. Install Antigravity CLI (`agy`) or set DEXT_AGY_PATH."
+            );
+        }
+        return Ok(ResolvedProviderConfig {
+            requires_api_key: false,
+            profile,
+            api_key: String::new(),
+            auth_kind: RuntimeAuthKind::None,
+            key_source: if available {
+                "cli:agy".to_string()
+            } else {
+                "missing:agy (install agy CLI or set DEXT_AGY_PATH)".to_string()
+            },
+            model,
+            base_url,
+        });
+    }
     let mut store = store;
     let explicit_api_key = dext_api_key_override();
     let stored_oauth = store
@@ -3706,6 +3900,13 @@ pub(crate) fn resolve_runtime_provider(
 }
 
 pub(crate) fn provider_auth_status(profile: &ProviderProfile, store: &AuthStore) -> String {
+    if request_contract_for_profile(profile) == RequestContract::AcpStdio {
+        return if crate::agy_acp::agy_binary_available() {
+            "cli:agy".to_string()
+        } else {
+            "missing:agy".to_string()
+        };
+    }
     let canonical = canonical_provider_id(&profile.id);
     if let Some(entry) = store
         .providers
@@ -3739,6 +3940,9 @@ pub(crate) fn provider_has_available_credentials(
     profile: &ProviderProfile,
     store: &AuthStore,
 ) -> bool {
+    if request_contract_for_profile(profile) == RequestContract::AcpStdio {
+        return crate::agy_acp::agy_binary_available();
+    }
     !profile.requires_api_key || resolve_provider_api_key(profile, store).is_some()
 }
 
@@ -4376,6 +4580,7 @@ pub(crate) struct LoginResult {
     pub(crate) message: String,
     pub(crate) provider_id: String,
     pub(crate) awaiting_credentials: bool,
+    pub(crate) cancelled: bool,
 }
 
 fn generate_code_verifier() -> Result<String> {
@@ -4904,10 +5109,20 @@ fn oauth_exchange_failure_result(
         ),
         provider_id: profile_id.to_string(),
         awaiting_credentials: true,
+        cancelled: false,
     }
 }
 
 fn run_oauth_login(oauth: &OAuthFlow, profile: &ProviderProfile) -> Result<LoginResult> {
+    run_interruptible_oauth_login(oauth, profile, &OAUTH_INTERRUPTS)
+}
+
+fn run_interruptible_oauth_login(
+    oauth: &OAuthFlow,
+    profile: &ProviderProfile,
+    interrupts: &OAuthInterrupts,
+) -> Result<LoginResult> {
+    let attempt = interrupts.start();
     let code_verifier = generate_code_verifier()?;
     let code_challenge = pkce_code_challenge(&code_verifier);
     let state = if oauth.protocol == OAuthProtocol::AnthropicClaude {
@@ -4983,7 +5198,23 @@ directly into dext. /login cancel aborts."
         .map(|notice| format!("\n{notice}"))
         .unwrap_or_default();
 
-    match open_url_in_browser(&authorize_url) {
+    let cancelled = || {
+        clear_pending_oauth_if_matches(&profile.id, &code_verifier, &state);
+        LoginResult {
+            message: format!("cancelled pending OAuth login for '{}'.", profile.id),
+            provider_id: profile.id.clone(),
+            awaiting_credentials: false,
+            cancelled: true,
+        }
+    };
+    if !attempt.is_current() {
+        return Ok(cancelled());
+    }
+    let launch = open_url_in_browser(&authorize_url);
+    if !attempt.is_current() {
+        return Ok(cancelled());
+    }
+    match launch {
         Ok(msg) if msg.starts_with("disabled-by-") => {
             set_active_provider_in_catalog(&profile.id)?;
             let reason = if msg == "disabled-by-wsl" {
@@ -4997,6 +5228,7 @@ directly into dext. /login cancel aborts."
                 ),
                 provider_id: profile.id.clone(),
                 awaiting_credentials: true,
+                cancelled: false,
             });
         }
         Ok(_) => {}
@@ -5008,6 +5240,7 @@ directly into dext. /login cancel aborts."
                 ),
                 provider_id: profile.id.clone(),
                 awaiting_credentials: true,
+                cancelled: false,
             });
         }
     }
@@ -5020,23 +5253,53 @@ directly into dext. /login cancel aborts."
             ),
             provider_id: profile.id.clone(),
             awaiting_credentials: true,
+            cancelled: false,
         });
     };
 
-    let received = match rx2.recv_timeout(std::time::Duration::from_secs(120)) {
-        Ok(received) => received,
-        Err(_) => {
-            set_active_provider_in_catalog(&profile.id)?;
-            return Ok(LoginResult {
-                message: format!(
-                    "OAuth login timed out (120s).\n\nOpen this URL manually:\n{authorize_url}\n\n{manual_hint}{listener_suffix}"
-                ),
-                provider_id: profile.id.clone(),
-                awaiting_credentials: true,
-            });
+    let wait_for_callback = || -> Option<ReceivedOAuthCallback> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            if !attempt.is_current() {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match rx2.recv_timeout(remaining.min(std::time::Duration::from_millis(100))) {
+                Ok(received) => return Some(received),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
         }
     };
+    let received_opt = if tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(wait_for_callback)
+    } else {
+        wait_for_callback()
+    };
+    let Some(received) = received_opt else {
+        if !attempt.is_current() {
+            return Ok(cancelled());
+        }
+        set_active_provider_in_catalog(&profile.id)?;
+        return Ok(LoginResult {
+            message: format!(
+                "OAuth login timed out (120s).\n\nOpen this URL manually:\n{authorize_url}\n\n{manual_hint}{listener_suffix}"
+            ),
+            provider_id: profile.id.clone(),
+            awaiting_credentials: true,
+            cancelled: false,
+        });
+    };
 
+    if !attempt.is_current() {
+        let _ = received.browser_result.send(OAuthBrowserResult::Failure);
+        return Ok(cancelled());
+    }
     let kind = received.kind;
     let code = match kind {
         OAuthCallbackKind::Code(code) => code,
@@ -5049,8 +5312,13 @@ directly into dext. /login cancel aborts."
             );
         }
     };
-    let token_response = exchange_oauth_code(oauth, &code, &code_verifier, &state, &redirect_uri);
+    let token_response =
+        exchange_oauth_code(oauth, &code, &code_verifier, &state, &redirect_uri, attempt);
 
+    if !attempt.is_current() {
+        let _ = received.browser_result.send(OAuthBrowserResult::Failure);
+        return Ok(cancelled());
+    }
     match token_response {
         Ok(tokens) => {
             if !pending_oauth_matches(&profile.id, &code_verifier, &state) {
@@ -5079,6 +5347,7 @@ directly into dext. /login cancel aborts."
                     ),
                     provider_id: profile.id.clone(),
                     awaiting_credentials: false,
+                    cancelled: false,
                 })
             })();
             let browser_result = if login.is_ok() {
@@ -5211,7 +5480,57 @@ fn clear_pending_oauth_if_matches(provider_id: &str, code_verifier: &str, state:
     }
 }
 
+#[derive(Default)]
+struct OAuthInterrupts(std::sync::atomic::AtomicU64);
+
+static OAUTH_INTERRUPTS: OAuthInterrupts = OAuthInterrupts(std::sync::atomic::AtomicU64::new(0));
+
+impl OAuthInterrupts {
+    fn interrupt(&self) -> u64 {
+        self.0
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    fn start(&self) -> OAuthAttempt<'_> {
+        OAuthAttempt {
+            interrupts: self,
+            epoch: self.interrupt(),
+        }
+    }
+
+    fn current(&self) -> OAuthAttempt<'_> {
+        OAuthAttempt {
+            interrupts: self,
+            epoch: self.0.load(std::sync::atomic::Ordering::SeqCst),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OAuthAttempt<'a> {
+    interrupts: &'a OAuthInterrupts,
+    epoch: u64,
+}
+
+impl OAuthAttempt<'_> {
+    fn is_current(self) -> bool {
+        self.interrupts.current().epoch == self.epoch
+    }
+
+    async fn interrupted(self) {
+        while self.is_current() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+pub(crate) fn interrupt_active_oauth_login() {
+    OAUTH_INTERRUPTS.interrupt();
+}
+
 pub(crate) fn cancel_pending_oauth_login() -> bool {
+    interrupt_active_oauth_login();
     let had_callback_login = pending_oauth_path().exists();
     clear_pending_oauth();
     had_callback_login
@@ -5389,6 +5708,7 @@ pub(crate) fn try_complete_oauth_from_callback(
     input: &str,
     expected_provider: Option<&str>,
 ) -> Result<Option<String>> {
+    let attempt = OAUTH_INTERRUPTS.current();
     let Some((parsed, pending)) = validate_pending_oauth_callback(input, expected_provider)? else {
         return Ok(None);
     };
@@ -5412,7 +5732,17 @@ pub(crate) fn try_complete_oauth_from_callback(
         &pending.code_verifier,
         &pending.state,
         &pending.redirect_uri,
-    )?;
+        attempt,
+    );
+    if !attempt.is_current() {
+        clear_pending_oauth_if_matches(
+            &pending.provider_id,
+            &pending.code_verifier,
+            &pending.state,
+        );
+        anyhow::bail!("OAuth login cancelled");
+    }
+    let tokens = tokens?;
     if !pending_oauth_matches(&pending.provider_id, &pending.code_verifier, &pending.state) {
         anyhow::bail!(
             "OAuth login was superseded by a newer login attempt. Complete the newest browser flow instead."
@@ -5525,8 +5855,8 @@ fn kimi_device_name() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-fn oauth_http_client() -> Result<reqwest::blocking::Client> {
-    provider_blocking_http_client_builder()
+fn oauth_http_client() -> Result<reqwest::Client> {
+    provider_async_http_client_builder()
         .connect_timeout(OAUTH_CONNECT_TIMEOUT)
         .timeout(OAUTH_REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
@@ -5534,15 +5864,13 @@ fn oauth_http_client() -> Result<reqwest::blocking::Client> {
         .context("build OAuth HTTP client")
 }
 
-fn read_oauth_json_response(mut response: reqwest::blocking::Response) -> Result<Value> {
+async fn read_oauth_json_response(mut response: reqwest::Response) -> Result<Value> {
     let mut bytes = Vec::new();
-    response
-        .by_ref()
-        .take(OAUTH_RESPONSE_MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .context("read OAuth response")?;
-    if bytes.len() as u64 > OAUTH_RESPONSE_MAX_BYTES {
-        anyhow::bail!("OAuth response exceeded the {OAUTH_RESPONSE_MAX_BYTES} byte limit");
+    while let Some(chunk) = response.chunk().await.context("read OAuth response")? {
+        if (bytes.len() as u64).saturating_add(chunk.len() as u64) > OAUTH_RESPONSE_MAX_BYTES {
+            anyhow::bail!("OAuth response exceeded the {OAUTH_RESPONSE_MAX_BYTES} byte limit");
+        }
+        bytes.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&bytes).context("OAuth response was not valid JSON")
 }
@@ -5553,125 +5881,154 @@ fn exchange_oauth_code(
     code_verifier: &str,
     state: &str,
     redirect_uri: &str,
+    attempt: OAuthAttempt<'_>,
 ) -> Result<ExchangedTokens> {
-    let client = oauth_http_client()?;
-    let mut request = client.post(&oauth.token_url);
-    if oauth.protocol == OAuthProtocol::AnthropicClaude {
-        request = request.json(&json!({
-            "grant_type": "authorization_code",
-            "code": code,
-            "client_id": oauth.client_id,
-            "code_verifier": code_verifier,
-            "state": state,
-            "redirect_uri": redirect_uri,
-        }));
-    } else {
-        request = request.form(&[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("client_id", oauth.client_id.as_str()),
-            ("code_verifier", code_verifier),
-            ("redirect_uri", redirect_uri),
-        ]);
-    }
-    let resp = request.send().context("token exchange request failed")?;
-    let status = resp.status();
-    if !status.is_success() {
-        anyhow::bail!("token exchange failed ({status}): provider rejected the OAuth exchange");
-    }
-    let body = read_oauth_json_response(resp).context("token exchange response was invalid")?;
-
-    let access_token = body
-        .get("access_token")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| anyhow::anyhow!("no access_token in OAuth response"))?;
-    let refresh_token = body
-        .get("refresh_token")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_string);
-    let expires_at = oauth_expires_at_from_response(
-        &body,
+    let oauth = oauth.clone();
+    let code = code.to_string();
+    let code_verifier = code_verifier.to_string();
+    let state = state.to_string();
+    let redirect_uri = redirect_uri.to_string();
+    let exchange = async move {
+        let client = oauth_http_client()?;
+        let mut request = client.post(&oauth.token_url);
         if oauth.protocol == OAuthProtocol::AnthropicClaude {
-            300
+            request = request.json(&json!({
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": oauth.client_id,
+                "code_verifier": code_verifier,
+                "state": state,
+                "redirect_uri": redirect_uri,
+            }));
         } else {
-            0
-        },
-    );
-    if oauth.protocol == OAuthProtocol::AnthropicClaude {
-        if refresh_token.is_none() {
-            anyhow::bail!("no refresh_token in Anthropic OAuth response");
+            request = request.form(&[
+                ("grant_type", "authorization_code"),
+                ("code", code.as_str()),
+                ("client_id", oauth.client_id.as_str()),
+                ("code_verifier", code_verifier.as_str()),
+                ("redirect_uri", redirect_uri.as_str()),
+            ]);
         }
-        if expires_at.is_none() {
-            anyhow::bail!("no valid expires_in in Anthropic OAuth response");
+        let resp = request
+            .send()
+            .await
+            .context("token exchange request failed")?;
+        let status = resp.status();
+        if !status.is_success() {
+            anyhow::bail!("token exchange failed ({status}): provider rejected the OAuth exchange");
         }
-    }
+        let body = read_oauth_json_response(resp)
+            .await
+            .context("token exchange response was invalid")?;
 
-    Ok(ExchangedTokens {
-        access_token,
-        refresh_token,
-        expires_at,
-    })
+        let access_token = body
+            .get("access_token")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!("no access_token in OAuth response"))?;
+        let refresh_token = body
+            .get("refresh_token")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string);
+        let expires_at = oauth_expires_at_from_response(
+            &body,
+            if oauth.protocol == OAuthProtocol::AnthropicClaude {
+                300
+            } else {
+                0
+            },
+        );
+        if oauth.protocol == OAuthProtocol::AnthropicClaude {
+            if refresh_token.is_none() {
+                anyhow::bail!("no refresh_token in Anthropic OAuth response");
+            }
+            if expires_at.is_none() {
+                anyhow::bail!("no valid expires_in in Anthropic OAuth response");
+            }
+        }
+
+        Ok(ExchangedTokens {
+            access_token,
+            refresh_token,
+            expires_at,
+        })
+    };
+    run_provider_future(async {
+        tokio::select! {
+            biased;
+            _ = attempt.interrupted() => anyhow::bail!("OAuth login cancelled"),
+            result = exchange => result,
+        }
+    })?
 }
 
 fn exchange_oauth_refresh_token(oauth: &OAuthFlow, refresh_token: &str) -> Result<ExchangedTokens> {
-    let client = oauth_http_client()?;
-    let mut request = client.post(&oauth.token_url);
-    if oauth.protocol == OAuthProtocol::AnthropicClaude {
-        request = request.json(&json!({
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "client_id": oauth.client_id,
-        }));
-    } else {
-        request = request.form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-            ("client_id", oauth.client_id.as_str()),
-        ]);
-    }
-    let resp = request.send().context("token refresh request failed")?;
-    let status = resp.status();
-    if !status.is_success() {
-        anyhow::bail!("token refresh failed ({status}): provider rejected the OAuth refresh");
-    }
-    let body = read_oauth_json_response(resp).context("token refresh response was invalid")?;
-
-    let access_token = body
-        .get("access_token")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| anyhow::anyhow!("no access_token in OAuth refresh response"))?;
-    let next_refresh = body
-        .get("refresh_token")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .or_else(|| Some(refresh_token.to_string()));
-    let expires_at = oauth_expires_at_from_response(
-        &body,
+    let oauth = oauth.clone();
+    let refresh_token = refresh_token.to_string();
+    run_provider_future(async move {
+        let client = oauth_http_client()?;
+        let mut request = client.post(&oauth.token_url);
         if oauth.protocol == OAuthProtocol::AnthropicClaude {
-            300
+            request = request.json(&json!({
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": oauth.client_id,
+            }));
         } else {
-            0
-        },
-    );
-    if oauth.protocol == OAuthProtocol::AnthropicClaude && expires_at.is_none() {
-        anyhow::bail!("no valid expires_in in Anthropic OAuth refresh response");
-    }
+            request = request.form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token.as_str()),
+                ("client_id", oauth.client_id.as_str()),
+            ]);
+        }
+        let resp = request
+            .send()
+            .await
+            .context("token refresh request failed")?;
+        let status = resp.status();
+        if !status.is_success() {
+            anyhow::bail!("token refresh failed ({status}): provider rejected the OAuth refresh");
+        }
+        let body = read_oauth_json_response(resp)
+            .await
+            .context("token refresh response was invalid")?;
 
-    Ok(ExchangedTokens {
-        access_token,
-        refresh_token: next_refresh,
-        expires_at,
-    })
+        let access_token = body
+            .get("access_token")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!("no access_token in OAuth refresh response"))?;
+        let next_refresh = body
+            .get("refresh_token")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string)
+            .or(Some(refresh_token));
+        let expires_at = oauth_expires_at_from_response(
+            &body,
+            if oauth.protocol == OAuthProtocol::AnthropicClaude {
+                300
+            } else {
+                0
+            },
+        );
+        if oauth.protocol == OAuthProtocol::AnthropicClaude && expires_at.is_none() {
+            anyhow::bail!("no valid expires_in in Anthropic OAuth refresh response");
+        }
+
+        Ok(ExchangedTokens {
+            access_token,
+            refresh_token: next_refresh,
+            expires_at,
+        })
+    })?
 }
 
 fn refresh_oauth_credential_if_needed(
@@ -5821,23 +6178,42 @@ pub(crate) fn login_provider(
 
     if key.trim().is_empty() {
         if !profile.requires_api_key {
+            if request_contract_for_profile(&profile) == RequestContract::AcpStdio {
+                let Some(agy_bin) = crate::agy_acp::resolve_agy_binary() else {
+                    anyhow::bail!(
+                        "agy CLI binary not found on PATH. Install Antigravity CLI (`agy`) or set DEXT_AGY_PATH."
+                    );
+                };
+                if allow_prompt && explicit_web {
+                    let status = Command::new(&agy_bin)
+                        .args(["acp", "--login"])
+                        .status()
+                        .with_context(|| format!("run `{} acp --login`", agy_bin.display()))?;
+                    if !status.success() {
+                        anyhow::bail!("`agy acp --login` exited with status {status}");
+                    }
+                }
+                catalog.active_provider = profile.id.clone();
+                save_provider_catalog(&catalog)?;
+                return Ok(LoginResult {
+                    message: format!(
+                        "provider '{}' selected using `{}` (ACP stdio). Run `agy acp --login` in your terminal if you have not signed in to Antigravity yet.",
+                        profile.id,
+                        agy_bin.display()
+                    ),
+                    provider_id: profile.id.clone(),
+                    awaiting_credentials: false,
+                    cancelled: false,
+                });
+            }
             catalog.active_provider = profile.id.clone();
             save_provider_catalog(&catalog)?;
             return Ok(LoginResult {
                 message: format!("provider '{}' selected. No API key required.", profile.id),
                 provider_id: profile.id.clone(),
                 awaiting_credentials: false,
+                cancelled: false,
             });
-        }
-
-        if explicit_web
-            && !anthropic_subscription_login
-            && store
-                .providers
-                .remove(&canonical_provider_id(&profile.id))
-                .is_some()
-        {
-            save_auth_store(&store)?;
         }
 
         if !explicit_web && anthropic_subscription_login {
@@ -5858,6 +6234,7 @@ pub(crate) fn login_provider(
                     ),
                     provider_id: profile.id.clone(),
                     awaiting_credentials: false,
+                    cancelled: false,
                 });
             }
         }
@@ -5865,10 +6242,11 @@ pub(crate) fn login_provider(
         if !explicit_web
             && !anthropic_subscription_login
             && let Some((secret, source)) = resolve_provider_api_key(&profile, &store)
+            && source != "env:DEXT_API_KEY"
         {
-            catalog.active_provider = profile.id.clone();
-            save_provider_catalog(&catalog)?;
             if source.starts_with("auth:") {
+                catalog.active_provider = profile.id.clone();
+                save_provider_catalog(&catalog)?;
                 return Ok(LoginResult {
                     message: format!(
                         "provider '{}' already authenticated via {} and set active",
@@ -5876,16 +6254,20 @@ pub(crate) fn login_provider(
                     ),
                     provider_id: profile.id.clone(),
                     awaiting_credentials: false,
+                    cancelled: false,
                 });
             }
 
             if source.starts_with("env:") {
+                validate_login_secret_for_provider(&profile, &secret)?;
                 store.providers.insert(
                     canonical_provider_id(&profile.id),
                     StoredCredential::ApiKey { key: secret },
                 );
                 save_auth_store(&store)?;
                 clear_pending_oauth_for_provider(&profile.id);
+                catalog.active_provider = profile.id.clone();
+                save_provider_catalog(&catalog)?;
                 return Ok(LoginResult {
                     message: format!(
                         "imported credentials for provider '{}' from {} into {} and set it active",
@@ -5895,6 +6277,7 @@ pub(crate) fn login_provider(
                     ),
                     provider_id: profile.id.clone(),
                     awaiting_credentials: false,
+                    cancelled: false,
                 });
             }
         }
@@ -5914,6 +6297,7 @@ pub(crate) fn login_provider(
                     ),
                     provider_id: profile.id.clone(),
                     awaiting_credentials: false,
+                    cancelled: false,
                 });
             }
             anyhow::bail!(
@@ -5987,6 +6371,7 @@ pub(crate) fn login_provider(
                 message: msg,
                 provider_id: profile.id.clone(),
                 awaiting_credentials: true,
+                cancelled: false,
             });
         }
     }
@@ -6005,6 +6390,7 @@ pub(crate) fn login_provider(
             message: msg,
             provider_id: profile.id.clone(),
             awaiting_credentials: false,
+            cancelled: false,
         });
     }
 
@@ -6033,6 +6419,7 @@ pub(crate) fn login_provider(
         ),
         provider_id: profile.id.clone(),
         awaiting_credentials: false,
+        cancelled: false,
     })
 }
 
@@ -6105,9 +6492,15 @@ fn render_provider_models(profile: &ProviderProfile) -> String {
         );
     }
     if !profile.requires_api_key {
-        out.push_str(
-            "\nnote: no credentials required; the local/server endpoint must already be running.",
-        );
+        if request_contract_for_profile(profile) == RequestContract::AcpStdio {
+            out.push_str(
+                "\nnote: uses local Antigravity CLI (`agy acp --stdio`); run `agy acp --login` if not signed in.",
+            );
+        } else {
+            out.push_str(
+                "\nnote: no credentials required; the local/server endpoint must already be running.",
+            );
+        }
     }
     if let Some(notes) = &profile.notes {
         out.push('\n');
@@ -6431,6 +6824,98 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).expect("create temp home");
         path
+    }
+
+    #[tokio::test]
+    async fn llama_context_probe_rejects_a_valid_prefix_of_an_interrupted_body() -> Result<()> {
+        use std::io::{BufRead as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let server = std::thread::spawn(move || -> io::Result<()> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            for (path, body, extra) in [
+                ("/props", r#"{"n_ctx":99999}"#, 10),
+                ("/slots", r#"{"n_ctx":8192}"#, 0),
+            ] {
+                let (mut stream, _) = loop {
+                    match listener.accept() {
+                        Ok(pair) => break pair,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(error) => return Err(error),
+                    }
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut request = String::new();
+                io::BufReader::new(&stream).read_line(&mut request)?;
+                assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len() + extra
+                )?;
+            }
+            Ok(())
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()?;
+        let tokens = fetch_llama_context_window(&client, &format!("http://{addr}")).await;
+        assert_eq!(tokens, Some(8192));
+        server.join().expect("context fixture panicked")?;
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_exchange_stops_waiting_when_interrupted() -> Result<()> {
+        let interrupts = std::sync::Arc::new(OAuthInterrupts::default());
+        let server_interrupts = interrupts.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let server = std::thread::spawn(move || -> io::Result<()> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let _socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            server_interrupts.interrupt();
+            // Keep the connection open so cancellation, not EOF, wins.
+            std::thread::sleep(Duration::from_secs(1));
+            Ok(())
+        });
+        let profile = built_in_provider_profiles()
+            .into_iter()
+            .find(|profile| profile.id == "chatgpt")
+            .context("ChatGPT profile")?;
+        let mut oauth = profile.oauth_flow.context("ChatGPT flow")?;
+        oauth.token_url = format!("http://{addr}/token");
+        let attempt = interrupts.start();
+        let result = exchange_oauth_code(
+            &oauth,
+            "fixture",
+            "verifier",
+            "state",
+            "http://localhost:1455/auth/callback",
+            attempt,
+        );
+        assert!(matches!(result, Err(error) if error.to_string() == "OAuth login cancelled"));
+        server.join().expect("OAuth fixture panicked")?;
+        Ok(())
     }
 
     #[test]
@@ -7016,7 +7501,8 @@ mod tests {
             oauth.redirect_uri = Some(format!("http://localhost:{preferred}/callback"));
             oauth.token_url = format!("http://{token_address}/token");
             profile.oauth_flow = Some(oauth.clone());
-            let login = run_oauth_login(&oauth, &profile);
+            let login =
+                run_interruptible_oauth_login(&oauth, &profile, &OAuthInterrupts::default());
             let token_result = token_server.join();
             let browser_result = browser.join();
             let token_request =
@@ -7149,6 +7635,14 @@ mod tests {
     }
 
     #[test]
+    fn oauth_refresh_rotates_and_persists_tokens_inside_tokio() -> Result<()> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?
+            .block_on(async { oauth_refresh_rotates_and_persists_tokens() })
+    }
+
     fn oauth_refresh_rotates_and_persists_tokens() -> Result<()> {
         let _guard = crate::test_env_lock();
         let home = temp_home("oauth-refresh-rotation");
@@ -7299,5 +7793,65 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&home);
         result
+    }
+
+    #[test]
+    fn auth_store_normalization_prefers_canonical_id_over_aliases() {
+        let normalized = normalize_auth_store(AuthStore {
+            version: AUTH_STORE_VERSION,
+            providers: HashMap::from([
+                (
+                    "codex".to_string(),
+                    StoredCredential::ApiKey {
+                        key: "alias-key".to_string(),
+                    },
+                ),
+                (
+                    "ChatGPT".to_string(),
+                    StoredCredential::ApiKey {
+                        key: "canonical-key".to_string(),
+                    },
+                ),
+                (
+                    "openai-codex".to_string(),
+                    StoredCredential::ApiKey {
+                        key: "second-alias-key".to_string(),
+                    },
+                ),
+            ]),
+        });
+
+        assert_eq!(normalized.providers.len(), 1);
+        assert!(matches!(
+            normalized.providers.get("chatgpt"),
+            Some(StoredCredential::ApiKey { key }) if key == "canonical-key"
+        ));
+    }
+
+    #[test]
+    fn builtin_agy_profile_resolves_contract_aliases_and_zero_pricing() {
+        let profiles = built_in_provider_profiles();
+        let agy = profiles
+            .iter()
+            .find(|p| p.id == "agy")
+            .expect("built-in agy provider");
+        assert_eq!(agy.api_provider, ApiProvider::Agy);
+        assert_eq!(request_contract_for_profile(agy), RequestContract::AcpStdio);
+        assert!(!agy.requires_api_key);
+        assert_eq!(agy.default_model, "gemini-4-neon");
+        assert_eq!(normalize_provider_model_value(agy, "neon"), "gemini-4-neon");
+        assert_eq!(
+            normalize_provider_model_value(agy, "agy-claude-opus-5-5"),
+            "claude-opus-5-5"
+        );
+        let spec = resolve_model_spec(agy, "gemini-4-neon");
+        assert_eq!(spec.context_window, Some(1_048_576));
+        assert!(spec.tools && spec.reasoning && spec.image_input);
+        assert_eq!(
+            spec.pricing.as_ref().map(|p| p.input_usd_per_mtok),
+            Some(0.0)
+        );
+        assert_eq!(canonical_provider_id("antigravity"), "agy");
+        assert_eq!(canonical_provider_id("agy-acp"), "agy");
     }
 }

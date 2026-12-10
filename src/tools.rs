@@ -98,13 +98,14 @@ pub(crate) fn provider_tool_definitions() -> Vec<Tool> {
         },
         Tool {
             name: "read_symbol",
-            description: "Read a source symbol by name, or the enclosing block around a 1-indexed line number. Rust files use the error-tolerant rust-analyzer syntax parser, preserve outer attributes/docs, reject ambiguous bare names, and accept Type::name, Type.name, or <Type as Trait>::name. Returns a line-numbered block plus context. May inspect absolute paths outside the sandbox read-only; writes remain confined. Source input is capped at 8 MiB/1M lines, symbol selectors at 1 KiB, and loading observes cancellation; non-Rust languages use a lightweight text/range heuristic.",
+            description: "Read a source symbol by name, the enclosing block around a 1-indexed line number, or a bounded Rust outline with symbol line ranges. Rust files use the error-tolerant rust-analyzer syntax parser, preserve outer attributes/docs, reject ambiguous bare names, and accept Type::name, Type.name, or <Type as Trait>::name. Returns a line-numbered block plus context. May inspect absolute paths outside the sandbox read-only; writes remain confined. Source input is capped at 8 MiB/1M lines, symbol selectors at 1 KiB, and loading observes cancellation; non-Rust languages use a lightweight text/range heuristic.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Absolute or relative source file path"},
-                    "symbol": {"type": "string", "maxLength": 1024, "description": "Unique function/type/impl/constant name to locate; Rust also accepts Type::name, Type.name, <Type as Trait>::name, and impl Type. Mutually exclusive with line."},
-                    "line": {"type": "integer", "minimum": 1, "description": "1-indexed line number; returns the enclosing block or paragraph. Mutually exclusive with symbol."},
+                    "symbol": {"type": "string", "maxLength": 1024, "description": "Unique function/type/impl/constant name to locate; Rust also accepts Type::name, Type.name, <Type as Trait>::name, and impl Type. Mutually exclusive with line and outline mode."},
+                    "line": {"type": "integer", "minimum": 1, "description": "1-indexed line number; returns the enclosing block or paragraph. Mutually exclusive with symbol and outline mode."},
+                    "outline": {"type": "boolean", "description": "Set true to list up to 200 Rust symbols with inclusive line ranges. Omit symbol, line, and context."},
                     "context": {"type": "integer", "minimum": 0, "maximum": 50, "description": "lines of context before/after the block (default 5, max 50)"}
                 },
                 "required": ["path"]
@@ -506,9 +507,7 @@ fn lean_description(name: &str, fallback: &str) -> String {
     match name {
         "read_file" => "Read capped line-numbered file window; absolute paths read-only.",
         "read_image" => "Workspace image approval; 100/turn; 20 MiB JPEG.",
-        "read_symbol" => {
-            "Read symbol/enclosing block; Rust AST selectors disambiguate; absolute paths read-only."
-        }
+        "read_symbol" => "Symbol, enclosing block, or Rust outline.",
         "write_file" => "Create/overwrite file.",
         "edit_file" => "Replace one unique exact string.",
         "multi_edit" => "Apply atomic exact replacements in one file.",

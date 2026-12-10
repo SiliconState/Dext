@@ -21,7 +21,7 @@
   <sub>Inline TUI with native scrollback. The capture uses approval Always, which is now the default.</sub>
 </p>
 
-Dext is an interactive terminal agent and automation-friendly CLI. It supports ChatGPT/Codex, OpenAI, Anthropic, GLM, Kimi Code, DeepSeek, and local OpenAI-compatible models without requiring a Dext-hosted service.
+Dext is an interactive terminal agent and automation-friendly CLI. It supports ChatGPT/Codex, OpenAI, Anthropic, GLM, Kimi Code, DeepSeek, local OpenAI-compatible models, and Antigravity (`agy` via `agy acp --stdio`) without requiring a Dext-hosted service.
 
 ## Install
 
@@ -61,6 +61,9 @@ cargo install --path . --force --locked
 # (Anthropic subscription compatibility is unofficial and version-pinned.)
 dext auth login chatgpt
 dext auth login anthropic
+
+# Or use your existing local Antigravity (`agy`) CLI login
+dext auth provider agy
 
 # Anthropic Console API keys remain supported through ANTHROPIC_API_KEY.
 

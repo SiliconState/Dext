@@ -9,12 +9,62 @@ pub(crate) const SELECTOR_MAX_BYTES: usize = 1024;
 pub(crate) const LINE_MAX: usize = 1_000_000;
 const SUGGESTION_LIMIT: usize = 5;
 const FUZZY_MAX_BYTES: usize = 256;
+const OUTLINE_MAX_SYMBOLS: usize = 200;
+const OUTLINE_MAX_BYTES: usize = 16 * 1024;
 
 type WindowResult = Result<Option<((usize, usize), bool)>, String>;
 
 pub(crate) enum Selector<'a> {
     Symbol(&'a str),
     Line(usize),
+    Outline,
+}
+
+pub(crate) fn selector(input: &serde_json::Value) -> Result<Selector<'_>, String> {
+    let symbol = match input["symbol"].as_str() {
+        Some(symbol) => Some(symbol.trim()),
+        None if input["symbol"].is_null() => None,
+        None => return Err("symbol must be a string".to_string()),
+    };
+    if let Some(symbol) = symbol {
+        if symbol.chars().any(char::is_control) {
+            return Err("symbol must not contain control characters".to_string());
+        }
+        if symbol.len() > SELECTOR_MAX_BYTES {
+            return Err(format!(
+                "symbol exceeds the {SELECTOR_MAX_BYTES} byte limit"
+            ));
+        }
+    }
+    let line = match input["line"].as_u64().and_then(|n| usize::try_from(n).ok()) {
+        Some(line) if line > 0 => Some(line),
+        None if input["line"].is_null() => None,
+        _ => return Err("line must be a positive integer".to_string()),
+    };
+    match input.get("outline") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(value) => match value.as_bool() {
+            None => return Err("outline must be a boolean".to_string()),
+            Some(true) => {
+                if input.get("symbol").is_some_and(|v| !v.is_null())
+                    || input.get("line").is_some_and(|v| !v.is_null())
+                {
+                    return Err("outline cannot be combined with symbol or line".to_string());
+                }
+                if input.get("context").is_some_and(|v| !v.is_null()) {
+                    return Err("context is only supported for symbol or line".to_string());
+                }
+                return Ok(Selector::Outline);
+            }
+            Some(false) => {}
+        },
+    }
+    match (symbol.filter(|s| !s.is_empty()), line) {
+        (Some(symbol), None) => Ok(Selector::Symbol(symbol)),
+        (None, Some(line)) => Ok(Selector::Line(line)),
+        (None, None) => Err("provide symbol or line, or set outline to true".to_string()),
+        _ => Err("provide exactly one of symbol or line".to_string()),
+    }
 }
 
 #[derive(Clone)]
@@ -35,6 +85,7 @@ struct RustIndex {
     impls: Vec<(String, TextRange)>,
     containers: Vec<TextRange>,
     incomplete: bool,
+    parse_error_at: Option<u32>,
 }
 
 pub(crate) fn read(
@@ -74,11 +125,21 @@ pub(crate) fn read(
         content
     };
     let starts = line_starts(content)?;
+    if matches!(selector, Selector::Outline) {
+        if !rust {
+            return Err(
+                "outline is only supported for Rust files; use symbol or line for other languages"
+                    .to_string(),
+            );
+        }
+        return Ok(RustIndex::new(content).outline(&starts, cap));
+    }
     if starts.is_empty() {
         return Err(format!("{display_path} is empty"));
     }
-    let rust_index = rust.then(|| RustIndex::new(content)).transpose()?;
+    let rust_index = rust.then(|| RustIndex::new(content));
     let ((start, end), incomplete) = match selector {
+        Selector::Outline => unreachable!("outline handled before block selection"),
         Selector::Line(line) => {
             if line == 0 || line > starts.len() {
                 return Err(format!(
@@ -97,7 +158,15 @@ pub(crate) fn read(
             let window = if let Some(index) = rust_index.as_ref() {
                 index.symbol_window(content, &starts, symbol, context)?
             } else {
-                generic_symbol_window(content, &starts, symbol, context)
+                let python = std::path::Path::new(display_path)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ["py", "pyi", "pyw"]
+                            .iter()
+                            .any(|kind| ext.eq_ignore_ascii_case(kind))
+                    });
+                generic_symbol_window(content, &starts, symbol, context, python)
                     .map(|window| (window, false))
             };
             let Some((window, incomplete)) = window else {
@@ -115,6 +184,9 @@ pub(crate) fn read(
     let mut rendered = render_window(content, &starts, start, end, cap);
     if incomplete {
         rendered.push_str("\n[incomplete Rust item: terminator not found before EOF]\n");
+    }
+    if let Some(byte) = rust_index.and_then(|index| index.parse_error_at) {
+        let _ = writeln!(rendered, "\n[partial parse: syntax error at byte {byte}]");
     }
     Ok(rendered)
 }
@@ -168,7 +240,7 @@ fn with_context(start: usize, end: usize, lines: usize, context: usize) -> (usiz
 }
 
 impl RustIndex {
-    fn new(content: &str) -> Result<Self, String> {
+    fn new(content: &str) -> Self {
         let parse = SourceFile::parse(content, Edition::CURRENT);
         let errors = parse.errors();
         let incomplete = !errors.is_empty()
@@ -176,23 +248,16 @@ impl RustIndex {
                 u32::from(error.range().end()) as usize >= content.len().saturating_sub(1)
                     && error.to_string().contains("expected R_CURLY")
             });
-        if !errors.is_empty() && !incomplete {
-            let error = &errors[0];
-            return Err(format!(
-                "cannot safely read Rust source: {} at byte {}",
-                error,
-                u32::from(error.range().start())
-            ));
-        }
         let file = parse.tree();
         let mut index = Self {
             candidates: Vec::new(),
             impls: Vec::new(),
             containers: Vec::new(),
             incomplete,
+            parse_error_at: errors.first().map(|error| u32::from(error.range().start())),
         };
         index.collect_items(file.items(), None);
-        Ok(index)
+        index
     }
 
     fn collect_items(&mut self, items: impl Iterator<Item = ast::Item>, module: Option<&str>) {
@@ -298,6 +363,38 @@ impl RustIndex {
             ast::ExternItem::TypeAlias(node) => self.push_named(&node, "type", module, None),
             ast::ExternItem::MacroCall(_) => {}
         }
+    }
+
+    fn outline(&self, starts: &[usize], cap: usize) -> String {
+        const TRUNCATED: &str = "[outline truncated]\n";
+        let cap = cap.min(OUTLINE_MAX_BYTES);
+        let mut out = self.parse_error_at.map_or_else(String::new, |byte| {
+            format!("[partial parse: syntax error at byte {byte}]\n")
+        });
+        let symbol_cap = cap.saturating_sub(TRUNCATED.len());
+        if self.candidates.is_empty() {
+            out.push_str("[no Rust symbols found]\n");
+        }
+        for (i, candidate) in self.candidates.iter().enumerate() {
+            let (start, end) = range_lines(candidate.range, starts);
+            let line = format!(
+                "{}-{}  {} {}\n",
+                start + 1,
+                end + 1,
+                candidate.kind,
+                candidate.qualified_name()
+            );
+            if i == OUTLINE_MAX_SYMBOLS || out.len().saturating_add(line.len()) > symbol_cap {
+                out.push_str(TRUNCATED);
+                break;
+            }
+            out.push_str(&line);
+        }
+        // Fixed notices and complete lines only (including very small caller caps).
+        if out.len() > cap {
+            out.truncate(out[..cap].rfind('\n').map_or(0, |i| i + 1));
+        }
+        out
     }
 
     fn line_window(&self, line: usize, starts: &[usize], context: usize) -> ((usize, usize), bool) {
@@ -621,31 +718,63 @@ fn generic_symbol_window(
     starts: &[usize],
     symbol: &str,
     context: usize,
+    python_source: bool,
 ) -> Option<(usize, usize)> {
     let index = (0..starts.len()).find(|index| {
         source_line(content, starts, *index).is_some_and(|line| declaration(line, symbol))
     })?;
+    let header = source_line(content, starts, index)?;
+    let indentation = |line: &str| line.len() - line.trim_start().len();
+    let python = python_source
+        && ["def", "class"]
+            .iter()
+            .any(|kind| keyword(strip_qualifiers(header), kind).is_some());
     let mut end = index;
-    let mut braces = 0i32;
-    let mut opened = false;
+    let mut braces = 0usize;
+    let mut delimiters = 0usize;
+    let mut body = false;
+    let mut continued = false;
+    let mut lex = SignatureScan::default();
     for line_index in index..starts.len() {
         let line = source_line(content, starts, line_index)?;
-        for byte in line.bytes() {
+        if python && body && delimiters == 0 && lex.quote.is_none() && !continued {
+            let trimmed = line.trim_start();
+            // Only logical code lines contribute to Python's indentation stack.
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if indentation(line) <= indentation(header) {
+                break;
+            }
+        }
+        let mut last_code_byte = None;
+        for byte in lex.code_bytes(line, python) {
+            last_code_byte = Some(byte);
             match byte {
-                b'{' => {
+                b'(' | b'[' => delimiters += 1,
+                b'{' if python => delimiters += 1,
+                b')' | b']' => delimiters = delimiters.saturating_sub(1),
+                b'}' if python => delimiters = delimiters.saturating_sub(1),
+                b':' if python && delimiters == 0 => body = true,
+                b'{' if !python => {
                     braces += 1;
-                    opened = true;
+                    body = true;
                 }
-                b'}' => braces -= 1,
+                b'}' if !python => braces = braces.saturating_sub(1),
                 _ => {}
             }
         }
-        end = line_index;
-        if opened && braces <= 0 {
+        continued = python && last_code_byte == Some(b'\\') && line.ends_with('\\');
+        if !body
+            && delimiters == 0
+            && lex.quote.is_none()
+            && line_index > index
+            && line.trim().is_empty()
+        {
             break;
         }
-        if !opened && line_index > index && line.trim().is_empty() {
-            end = line_index - 1;
+        end = line_index;
+        if !python && body && braces == 0 {
             break;
         }
     }
@@ -668,33 +797,89 @@ fn paragraph_window(content: &str, starts: &[usize], target: usize) -> (usize, u
     (start, end)
 }
 
-fn declaration(line: &str, symbol: &str) -> bool {
-    let mut text = strip_qualifiers(line);
-    if let Some(rest) = keyword(text, "const").and_then(|rest| keyword(rest, "fn")) {
-        text = rest;
-    } else {
-        for candidate in [
-            "fn",
-            "struct",
-            "enum",
-            "trait",
-            "type",
-            "mod",
-            "class",
-            "def",
-            "func",
-            "function",
-            "interface",
-            "const",
-            "static",
-        ] {
-            if let Some(rest) = keyword(text, candidate) {
-                text = rest;
-                break;
+#[derive(Default)]
+struct SignatureScan {
+    quote: Option<(u8, bool)>,
+    block_comment: bool,
+}
+
+impl SignatureScan {
+    fn code_bytes<'a>(&'a mut self, line: &'a str, python: bool) -> impl Iterator<Item = u8> + 'a {
+        let mut bytes = line.bytes().peekable();
+        std::iter::from_fn(move || {
+            while let Some(byte) = bytes.next() {
+                if self.block_comment {
+                    if byte == b'*' && bytes.next_if_eq(&b'/').is_some() {
+                        self.block_comment = false;
+                    }
+                } else if let Some((quote, triple)) = self.quote {
+                    if byte == b'\\' {
+                        bytes.next();
+                    } else if byte == quote
+                        && (!triple
+                            || (bytes.peek() == Some(&quote)
+                                && bytes.clone().nth(1) == Some(quote)))
+                    {
+                        if triple {
+                            bytes.next();
+                            bytes.next();
+                        }
+                        self.quote = None;
+                    }
+                } else {
+                    match byte {
+                        b'\'' | b'"' | b'`' => {
+                            let triple = python
+                                && byte != b'`'
+                                && bytes.peek() == Some(&byte)
+                                && bytes.clone().nth(1) == Some(byte);
+                            if triple {
+                                bytes.next();
+                                bytes.next();
+                            }
+                            self.quote = Some((byte, triple));
+                        }
+                        b'#' if python => return None,
+                        b'/' if !python && bytes.next_if_eq(&b'/').is_some() => return None,
+                        b'/' if !python && bytes.next_if_eq(&b'*').is_some() => {
+                            self.block_comment = true
+                        }
+                        _ => return Some(byte),
+                    }
+                }
             }
-        }
+            None
+        })
     }
-    identifier(text).is_some_and(|name| clean_name(name) == symbol)
+}
+
+fn declaration(line: &str, symbol: &str) -> bool {
+    let text = strip_qualifiers(line);
+    let rest = keyword(text, "const")
+        .and_then(|rest| keyword(rest, "fn"))
+        .or_else(|| {
+            [
+                "fn",
+                "struct",
+                "enum",
+                "trait",
+                "type",
+                "mod",
+                "class",
+                "def",
+                "func",
+                "function",
+                "interface",
+                "const",
+                "static",
+                "let",
+                "var",
+            ]
+            .into_iter()
+            .find_map(|candidate| keyword(text, candidate))
+        });
+    rest.and_then(identifier)
+        .is_some_and(|name| clean_name(name) == symbol)
 }
 
 fn strip_qualifiers(mut text: &str) -> &str {
@@ -835,8 +1020,12 @@ fn fuzzy_score(query: &str, candidate: &str) -> Option<usize> {
     if candidate.contains(&query) {
         return Some(30 + candidate.len().saturating_sub(query.len()));
     }
+    let limit = (query.len().max(candidate.len()) / 3).max(2);
+    if query.chars().count().abs_diff(candidate.chars().count()) > limit {
+        return None;
+    }
     let distance = levenshtein(&query, &candidate);
-    (distance <= (query.len().max(candidate.len()) / 3).max(2)).then_some(50 + distance * 4)
+    (distance <= limit).then_some(50 + distance * 4)
 }
 
 fn levenshtein(left: &str, right: &str) -> usize {
@@ -993,6 +1182,66 @@ impl Second { fn new() { /* } */ } }
     }
 
     #[test]
+    fn python_symbol_includes_indented_body_after_blank_line() {
+        let source = "def target():\n    first()\n\n    second()\n\ndef other():\n    pass\n";
+        let output = read(
+            source,
+            "example.py",
+            false,
+            Selector::Symbol("target"),
+            0,
+            4096,
+        )
+        .unwrap();
+        assert!(output.contains("second()"), "{output}");
+        assert!(!output.contains("other()"), "{output}");
+    }
+
+    #[test]
+    fn generic_symbol_ignores_calls_and_honors_signature_boundaries() {
+        let python = "target(123)\ntarget = fallback\ndef target(\n    value: str = \"a:b\",\n\n) -> str:\n    return value\nnext_call()\n";
+        let output = read(
+            python,
+            "example.py",
+            false,
+            Selector::Symbol("target"),
+            0,
+            4096,
+        )
+        .unwrap();
+        assert!(output.contains("return value"), "{output}");
+        assert!(
+            !output.contains("target(123)") && !output.contains("next_call()"),
+            "{output}"
+        );
+        let js = "target();\nfunction target() {\n  /* } */\n  const text = '}';\n  return text;\n}\nnextCall();\n";
+        let output = read(js, "example.js", false, Selector::Symbol("target"), 0, 4096).unwrap();
+        assert!(output.contains("return text"), "{output}");
+        assert!(
+            !output.contains("target();") && !output.contains("nextCall();"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn python_symbol_body_uses_logical_indentation() {
+        let source = "class Example:\n    async def target(self):\n        text = '''\nunindented string, including ' and a brace }\n'''\n        first(\n            text,\n)\n# comment\n        return second()\n    def next_method(self):\n        pass\n";
+        let output = read(
+            source,
+            "example.py",
+            false,
+            Selector::Symbol("target"),
+            0,
+            4096,
+        )
+        .unwrap();
+        assert!(output.contains("unindented string"), "{output}");
+        assert!(output.contains("# comment"), "{output}");
+        assert!(output.contains("return second()"), "{output}");
+        assert!(!output.contains("next_method"), "{output}");
+    }
+
+    #[test]
     fn parses_crlf_sources_with_backslash_newline_continuations() {
         let crlf = "const X: &str = \"\\\r\ncontinued\";\r\nfn target() {}\r\n";
         let output = rust(crlf, Selector::Symbol("target")).unwrap();
@@ -1000,14 +1249,37 @@ impl Second { fn new() { /* } */ } }
     }
 
     #[test]
-    fn malformed_rust_fails_closed_but_incomplete_item_is_marked() {
-        let malformed =
-            rust("fn broken() { let x = \"; }", Selector::Symbol("broken")).unwrap_err();
+    fn malformed_rust_keeps_partial_symbols_and_marks_errors() {
+        let malformed = rust(
+            "fn intact() {}\nfn broken() { let x = \"; }",
+            Selector::Symbol("intact"),
+        )
+        .unwrap();
+        assert!(malformed.contains("fn intact()"), "{malformed}");
         assert!(
-            malformed.contains("cannot safely read Rust source"),
+            malformed.contains("[partial parse: syntax error at byte "),
             "{malformed}"
         );
         let incomplete = rust("fn pending() {\n", Selector::Symbol("pending")).unwrap();
         assert!(incomplete.contains("incomplete Rust item"), "{incomplete}");
+    }
+
+    #[test]
+    fn selector_accepts_explicit_null_optional_fields() {
+        let input = serde_json::json!({
+            "path": "src/main.rs",
+            "outline": true,
+            "symbol": null,
+            "line": null,
+            "context": null
+        });
+        assert!(matches!(selector(&input), Ok(Selector::Outline)));
+        let sym = serde_json::json!({
+            "path": "src/main.rs",
+            "outline": null,
+            "symbol": "main",
+            "line": null
+        });
+        assert!(matches!(selector(&sym), Ok(Selector::Symbol("main"))));
     }
 }

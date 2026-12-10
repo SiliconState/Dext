@@ -33,18 +33,6 @@ fn tui_smoke_launches_narrow_and_wide_terminals() {
 fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    struct TestChild {
-        child: Child,
-        pty: Pty,
-    }
-    impl Drop for TestChild {
-        fn drop(&mut self) {
-            if !matches!(self.child.try_wait(), Ok(Some(_))) {
-                terminate_child(&mut self.pty, &mut self.child);
-            }
-        }
-    }
-
     let temp = TempDir::new("dext-tui-checkpoint-warnings").expect("temp dir");
     let sandbox = temp.path().join("sandbox");
     let dext_home = temp.path().join("dext-home");
@@ -91,6 +79,7 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
                 }
                 Err(error) => panic!("mock accept: {error}"),
             };
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_write_timeout(Some(Duration::from_secs(2)))
                 .expect("bound mock response writes");
@@ -121,8 +110,8 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
         }
         assert_eq!(completed, 2, "mock tool round did not finish");
     });
-    let pty = Pty::open(TUI_COLS, TUI_ROWS).expect("pty");
-    let child = spawn_dext_with_env(
+    let mut pty = Pty::open(TUI_COLS, TUI_ROWS).expect("pty");
+    let mut child = spawn_dext_with_env(
         &pty,
         &sandbox,
         &dext_home,
@@ -136,9 +125,12 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
         ],
     )
     .expect("spawn dext");
-    let mut fixture = TestChild { child, pty };
-    let TestChild { child, pty } = &mut fixture;
-    assert_visible(pty, child, "Type a request", Duration::from_secs(5));
+    assert_visible(
+        &mut pty,
+        &mut child,
+        "Type a request",
+        Duration::from_secs(5),
+    );
 
     let checkpoints = sandbox.join(".dext/checkpoints");
     fs::create_dir_all(&checkpoints).unwrap();
@@ -156,8 +148,8 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
     fs::write(&orphan, "orphaned swap").unwrap();
     pty.write_all_retry(b"Save result.txt\r").unwrap();
     assert_visible(
-        pty,
-        child,
+        &mut pty,
+        &mut child,
         "Checkpoint fixture ready",
         Duration::from_secs(5),
     );
@@ -165,8 +157,8 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
     pty.write_all_retry(b"\x1b[200~/compact 17\x1b[201~")
         .unwrap();
     assert_visible_since(
-        pty,
-        child,
+        &mut pty,
+        &mut child,
         draft_start,
         "/compact 17",
         Duration::from_secs(5),
@@ -174,12 +166,18 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
     let warning_start = pty.capture.len();
     release_tx.send(()).unwrap();
     assert_visible(
-        pty,
-        child,
+        &mut pty,
+        &mut child,
         "fixture completed successfully",
         Duration::from_secs(10),
     );
-    assert_visible_since(pty, child, warning_start, "1 tool", Duration::from_secs(5));
+    assert_visible_since(
+        &mut pty,
+        &mut child,
+        warning_start,
+        "1 tool",
+        Duration::from_secs(5),
+    );
     let output = strip_ansi(&String::from_utf8_lossy(&pty.capture[warning_start..]));
     assert!(
         output.contains("⚠ [checkpoint] repaired checkpoint manifest mode"),
@@ -203,32 +201,32 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
     );
 
     let replay_start = pty.capture.len();
-    pty.resize(child, TUI_NARROW_COLS, TUI_ROWS).unwrap();
+    pty.resize(&child, TUI_NARROW_COLS, TUI_ROWS).unwrap();
     assert_visible_since(
-        pty,
-        child,
+        &mut pty,
+        &mut child,
         replay_start,
         "retention warning",
         Duration::from_secs(5),
     );
     assert_visible_since(
-        pty,
-        child,
+        &mut pty,
+        &mut child,
         replay_start,
         "skipped 1 unreadable manifest entry",
         Duration::from_secs(5),
     );
     assert_visible_since(
-        pty,
-        child,
+        &mut pty,
+        &mut child,
         replay_start,
         "/compact 17",
         Duration::from_secs(5),
     );
     pty.write_all_retry(b"%\r").unwrap();
     assert_visible(
-        pty,
-        child,
+        &mut pty,
+        &mut child,
         "compact threshold set to 17%",
         Duration::from_secs(5),
     );
@@ -236,8 +234,8 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
     fs::write(sandbox.join("hooks.json"), "{ malformed").unwrap();
     pty.write_all_retry(b"/hooks reload\r").unwrap();
     assert_visible_since(
-        pty,
-        child,
+        &mut pty,
+        &mut child,
         hooks_start,
         "hooks reloaded",
         Duration::from_secs(5),
@@ -249,12 +247,198 @@ fn tui_checkpoint_warnings_stay_in_transcript_and_preserve_draft() {
     );
     pty.write_all_retry(b"\x04").unwrap();
     assert!(
-        wait_for_exit(child, Duration::from_secs(5), pty)
+        wait_for_exit(&mut child, Duration::from_secs(5), &mut pty)
             .unwrap()
             .success()
     );
     assert_no_crash_text(&pty.visible_text());
     server.join().expect("mock server thread");
+}
+
+#[test]
+fn tui_virtual_workspace_verification_preserves_the_live_composer() {
+    let temp = TempDir::new("dext-tui-virtual-workspace").expect("temp dir");
+    let sandbox = temp.path().join("sandbox");
+    let dext_home = temp.path().join("dext-home");
+    let home = temp.path().join("home");
+    for path in [&sandbox, &dext_home, &home] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(sandbox.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&sandbox)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("fixture git");
+        assert!(output.status.success(), "{output:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "Cargo.toml"]);
+    git(&[
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "user.name=Test",
+        "commit",
+        "-qm",
+        "base",
+    ]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut completed = 0;
+        while completed < 2 && Instant::now() < deadline {
+            let (mut stream, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) => panic!("mock accept: {error}"),
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let request = read_mock_openai_request(&mut stream);
+            let request = String::from_utf8_lossy(&request);
+            if !request.starts_with("POST /v1/chat/completions ") {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                continue;
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+            let frame = if completed == 0 {
+                let ready = serde_json::json!({"choices":[{"delta":{"reasoning_content":"Workspace fixture ready\n"},"finish_reason":null}]});
+                write!(stream, "data: {ready}\n\n").unwrap();
+                stream.flush().unwrap();
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                let arguments =
+                    serde_json::json!({"command":"cargo test --workspace --quiet"}).to_string();
+                serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"workspace-test","type":"function","function":{"name":"bash","arguments":arguments}}]},"finish_reason":"tool_calls"}]})
+            } else {
+                assert!(request.contains("permission denied by user"), "{request}");
+                serde_json::json!({"choices":[{"delta":{"content":"Workspace verification round returned: the Cargo test was not run because approval was denied."},"finish_reason":"stop"}]})
+            };
+            write!(stream, "data: {frame}\n\ndata: [DONE]\n\n").unwrap();
+            stream.flush().unwrap();
+            completed += 1;
+        }
+        assert_eq!(completed, 2, "mock tool round did not finish");
+    });
+
+    // Without approval, the fingerprint preflight still runs, but Cargo does not.
+    let mut pty = Pty::open(TUI_COLS, TUI_ROWS).unwrap();
+    let mut child = spawn_dext_with_env(
+        &pty,
+        &sandbox,
+        &dext_home,
+        &home,
+        &[("DEXT_BASE_URL", &base_url)],
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(5);
+    assert_visible(&mut pty, &mut child, "Type a request", timeout);
+    pty.write_all_retry(b"Check this workspace\r").unwrap();
+    assert_visible(&mut pty, &mut child, "Workspace fixture ready", timeout);
+    let draft_start = pty.capture.len();
+    pty.write_all_retry(b"\x1b[200~/compact 17\x1b[201~")
+        .unwrap();
+    assert_visible_since(&mut pty, &mut child, draft_start, "/compact 17", timeout);
+    release_tx.send(()).unwrap();
+    assert_visible(
+        &mut pty,
+        &mut child,
+        "Workspace verification round returned",
+        timeout,
+    );
+    // Wait for the turn-end summary before submitting a non-runtime slash command.
+    assert_visible(&mut pty, &mut child, "1 tool ·", timeout);
+    assert_eq!(
+        count_bytes(&pty.capture, b"\x1b[?2004l"),
+        0,
+        "terminal restored mid-session"
+    );
+
+    pty.write_all_retry(b"%\r").unwrap();
+    assert_visible(
+        &mut pty,
+        &mut child,
+        "compact threshold set to 17%",
+        timeout,
+    );
+    pty.write_all_retry(b"\x04").unwrap();
+    assert!(
+        wait_for_exit(&mut child, timeout, &mut pty)
+            .unwrap()
+            .success()
+    );
+    assert_no_crash_text(&pty.visible_text());
+    assert!(!dext_home.join("crashes").exists());
+    server.join().unwrap();
+}
+
+#[test]
+fn tui_signals_clear_the_inline_viewport_before_reporting_shutdown() {
+    for (signal, name) in [
+        (libc::SIGTERM, "SIGTERM"),
+        (libc::SIGINT, "SIGINT"),
+        (libc::SIGHUP, "SIGHUP"),
+    ] {
+        check_tui_signal_shutdown(signal, name);
+    }
+}
+
+fn check_tui_signal_shutdown(signal: libc::c_int, name: &str) {
+    let temp = TempDir::new("dext-tui-signal").unwrap();
+    let sandbox = temp.path().join("sandbox");
+    let dext_home = temp.path().join("dext-home");
+    let home = temp.path().join("home");
+    for path in [&sandbox, &dext_home, &home] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let mut pty = Pty::open(TUI_COLS, TUI_ROWS).unwrap();
+    let mut child = spawn_dext(&pty, &sandbox, &dext_home, &home).unwrap();
+    let timeout = Duration::from_secs(5);
+    assert_visible(&mut pty, &mut child, "Type a request", timeout);
+    // A bracketed paste renders in one input event instead of per-key deltas.
+    pty.write_all_retry(b"\x1b[200~unsent draft\x1b[201~")
+        .unwrap();
+    assert_visible(&mut pty, &mut child, "unsent draft", timeout);
+
+    let offset = pty.capture.len();
+    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
+    let status = wait_for_exit(&mut child, timeout, &mut pty).unwrap();
+    let output = String::from_utf8_lossy(&pty.capture[offset..]);
+    assert_eq!(status.code(), Some(128 + signal), "{output:?}");
+    let clear = output
+        .find("\x1b[J")
+        .or_else(|| output.find("\x1b[0J"))
+        .expect("clear the inline viewport");
+    let reset = output.find("\x1b[?2004l").expect("restore bracketed paste");
+    let notice = output
+        .find(&format!("Dext stopped after {name}"))
+        .expect("signal notice");
+    assert!(clear < reset && reset < notice, "{output:?}");
+    assert!(
+        !output.contains("\x1b[3J"),
+        "shutdown must not purge scrollback"
+    );
+    assert_no_crash_text(&output);
+    assert!(!dext_home.join("crashes").exists());
 }
 
 #[test]
@@ -912,8 +1096,7 @@ fn tui_path_picker_inserts_without_submitting_and_preserves_draft_on_cancel() {
         Duration::from_secs(5),
     );
     pty.write_all_retry(b"check ").expect("type draft");
-    pty.write_all_retry(b"\x10")
-        .expect("open picker with Ctrl+P");
+    pty.write_all_retry(b"@").expect("open picker with @");
     assert_visible(
         &mut pty,
         &mut child,
@@ -1326,6 +1509,166 @@ fn tui_resume_picker_loads_selected_saved_session() {
     assert_no_crash_text(&pty.visible_text());
 }
 
+#[test]
+fn tui_resume_picker_loads_older_sessions_on_demand() {
+    let temp = TempDir::new("dext-tui-resume-pages").expect("temp dir");
+    let sandbox = temp.path().join("sandbox");
+    let dext_home = temp.path().join("dext-home");
+    let home = temp.path().join("home");
+    let sessions = temp.path().join("sessions");
+    for dir in [&sandbox, &dext_home, &home, &sessions] {
+        fs::create_dir_all(dir).expect("create directory");
+    }
+    let fixture = include_str!("fixtures/state/sessions/v1.jsonl");
+    for i in 0..64 {
+        fs::write(sessions.join(format!("page-{i:02}.jsonl")), fixture).expect("write first page");
+    }
+    fs::write(sessions.join("tail.jsonl"), fixture).expect("write second page");
+    let mut pty = Pty::open(TUI_COLS, TUI_ROWS).expect("open pty");
+    let mut child = spawn_dext_with_env(
+        &pty,
+        &sandbox,
+        &dext_home,
+        &home,
+        &[(
+            "DEXT_SESSIONS_DIR",
+            sessions.to_str().expect("utf8 test path"),
+        )],
+    )
+    .expect("spawn dext in pty");
+    assert_visible(
+        &mut pty,
+        &mut child,
+        "Type a request",
+        Duration::from_secs(5),
+    );
+    pty.write_all_retry(b"/resume\r").expect("open picker");
+    assert_visible(
+        &mut pty,
+        &mut child,
+        "Named · page-00",
+        Duration::from_secs(5),
+    );
+    pty.write_all_retry(b"\x1b[F").expect("select load more");
+    assert_visible(
+        &mut pty,
+        &mut child,
+        "▸ Load more sessions",
+        Duration::from_secs(3),
+    );
+    assert!(!pty.visible_text().contains("tail.jsonl"));
+    let before_page = pty.capture.len();
+    pty.write_all_retry(b"\r").expect("load second page");
+    assert_visible_since(
+        &mut pty,
+        &mut child,
+        before_page,
+        "tail.jsonl",
+        Duration::from_secs(3),
+    );
+    pty.write_all_retry(b"\r").expect("select older session");
+    assert_visible(
+        &mut pty,
+        &mut child,
+        "loaded 1 messages",
+        Duration::from_secs(5),
+    );
+    let before_reopen = pty.capture.len();
+    pty.write_all_retry(b"/resume\r").expect("reopen picker");
+    assert_visible_since(
+        &mut pty,
+        &mut child,
+        before_reopen,
+        "resume session",
+        Duration::from_secs(3),
+    );
+    pty.write_all_retry(b"\x1b[F")
+        .expect("select load more again");
+    assert_visible_since(
+        &mut pty,
+        &mut child,
+        before_reopen,
+        "Load more sessions",
+        Duration::from_secs(3),
+    );
+    let before_page = pty.capture.len();
+    pty.write_all_retry(b"\r").expect("load second page again");
+    assert_visible_since(
+        &mut pty,
+        &mut child,
+        before_page,
+        "tail.jsonl",
+        Duration::from_secs(3),
+    );
+    // The file can change after the picker has validated its header.
+    let tail = sessions.join("tail.jsonl");
+    fs::remove_file(&tail).expect("remove the selected file");
+    let fifo = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(tail.as_os_str()))
+        .expect("test FIFO path");
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    pty.write_all_retry(b"\r").expect("select replaced session");
+    assert_visible(
+        &mut pty,
+        &mut child,
+        "session path is not a regular file",
+        Duration::from_secs(3),
+    );
+    pty.write_all_retry(b"\x04").expect("quit");
+    assert!(
+        wait_for_exit(&mut child, Duration::from_secs(5), &mut pty)
+            .expect("exit")
+            .success()
+    );
+}
+
+#[test]
+fn tui_startup_does_not_wait_for_keyboard_capability_reply() {
+    let temp = TempDir::new("dext-tui-keyboard").expect("temp dir");
+    for (term, program, override_value, enhanced) in [
+        ("xterm-kitty", "kitty", "auto", 1),
+        ("tmux-256color", "kitty", "auto", 0),
+        ("tmux-256color", "kitty", "1", 1),
+        ("xterm-kitty", "kitty", "0", 0),
+    ] {
+        let mut pty = Pty::open(TUI_COLS, TUI_ROWS).expect("open pty");
+        let mut child = spawn_dext_with_env(
+            &pty,
+            temp.path(),
+            temp.path(),
+            temp.path(),
+            &[
+                ("TERM", term),
+                ("TERM_PROGRAM", program),
+                ("DEXT_KEYBOARD_ENHANCEMENT", override_value),
+            ],
+        )
+        .expect("spawn dext in pty");
+        assert_visible(
+            &mut pty,
+            &mut child,
+            "Type a request",
+            Duration::from_secs(5),
+        );
+        assert_eq!(count_bytes(&pty.capture, b"\x1b[?u"), 0);
+        assert_eq!(
+            count_bytes(&pty.capture, b"\x1b[>1u"),
+            enhanced,
+            "startup mode: {term}, override {override_value}"
+        );
+        pty.write_all_retry(b"\x04").expect("quit");
+        assert!(
+            wait_for_exit(&mut child, Duration::from_secs(5), &mut pty)
+                .expect("exit")
+                .success()
+        );
+        assert_eq!(
+            count_bytes(&pty.capture, b"\x1b[<1u"),
+            enhanced,
+            "shutdown mode: {term}, override {override_value}"
+        );
+    }
+}
+
 fn run_tui_smoke(cols: u16, rows: u16, exercise_help: bool) {
     let temp = TempDir::new("dext-tui-smoke").expect("temp dir");
     let sandbox = temp.path().join("sandbox");
@@ -1504,7 +1847,39 @@ fn serve_mock_openai_request(
     true
 }
 
-fn spawn_dext(pty: &Pty, sandbox: &Path, dext_home: &Path, home: &Path) -> io::Result<Child> {
+struct TestChild(Child);
+
+impl std::ops::Deref for TestChild {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for TestChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for TestChild {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        // Panic cleanup does not depend on a working terminal reader.
+        unsafe {
+            libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL);
+        }
+        let _ = self.0.kill();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && matches!(self.0.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn spawn_dext(pty: &Pty, sandbox: &Path, dext_home: &Path, home: &Path) -> io::Result<TestChild> {
     spawn_dext_with_env(pty, sandbox, dext_home, home, &[])
 }
 
@@ -1514,7 +1889,7 @@ fn spawn_dext_with_env(
     dext_home: &Path,
     home: &Path,
     extra_env: &[(&str, &str)],
-) -> io::Result<Child> {
+) -> io::Result<TestChild> {
     spawn_dext_configured(pty, sandbox, dext_home, home, extra_env, false)
 }
 
@@ -1525,7 +1900,7 @@ fn spawn_dext_configured(
     home: &Path,
     extra_env: &[(&str, &str)],
     persistent: bool,
-) -> io::Result<Child> {
+) -> io::Result<TestChild> {
     let stdin = unsafe { File::from_raw_fd(dup_fd(pty.slave_file())?) };
     let stdout = unsafe { File::from_raw_fd(dup_fd(pty.slave_file())?) };
     let stderr = unsafe { File::from_raw_fd(dup_fd(pty.slave_file())?) };
@@ -1573,7 +1948,7 @@ fn spawn_dext_configured(
         });
     }
 
-    cmd.spawn()
+    cmd.spawn().map(TestChild)
 }
 
 fn terminate_child(pty: &mut Pty, child: &mut Child) {
@@ -2035,6 +2410,7 @@ struct Pty {
     slave: File,
     capture: Vec<u8>,
     dsr_queries: usize,
+    dsr_scan_pos: usize,
 }
 
 impl Pty {
@@ -2088,6 +2464,7 @@ impl Pty {
             slave,
             capture: Vec::new(),
             dsr_queries: 0,
+            dsr_scan_pos: 0,
         })
     }
 
@@ -2206,19 +2583,15 @@ impl Pty {
 
     fn answer_cursor_position_queries(&mut self) -> io::Result<()> {
         let query = b"\x1b[6n";
-        let mut cleaned = Vec::with_capacity(self.capture.len());
         let mut replies = 0usize;
-        let mut i = 0usize;
-        while i < self.capture.len() {
-            if self.capture[i..].starts_with(query) {
+        while self.capture.len().saturating_sub(self.dsr_scan_pos) >= query.len() {
+            if self.capture[self.dsr_scan_pos..].starts_with(query) {
                 replies += 1;
-                i += query.len();
+                self.dsr_scan_pos += query.len();
             } else {
-                cleaned.push(self.capture[i]);
-                i += 1;
+                self.dsr_scan_pos += 1;
             }
         }
-        self.capture = cleaned;
         self.dsr_queries = self.dsr_queries.saturating_add(replies);
         for _ in 0..replies {
             self.write_all_retry(b"\x1b[1;1R")?;

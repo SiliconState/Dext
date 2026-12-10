@@ -345,47 +345,12 @@ pub(crate) fn tool_input_issue(name: &str, input: &Value) -> Option<String> {
             None
         }
         "read_symbol" => {
-            if !input["symbol"].is_null() && !input["symbol"].is_string() {
-                return Some("symbol must be a string".to_string());
-            }
-            if input["symbol"]
-                .as_str()
-                .map(str::trim)
-                .is_some_and(|symbol| symbol.chars().any(char::is_control))
-            {
-                return Some("symbol must not contain control characters".to_string());
-            }
-            if input["symbol"]
-                .as_str()
-                .map(str::trim)
-                .is_some_and(|symbol| symbol.len() > crate::read_symbol::SELECTOR_MAX_BYTES)
-            {
-                return Some(format!(
-                    "symbol exceeds the {} byte limit",
-                    crate::read_symbol::SELECTOR_MAX_BYTES
-                ));
-            }
-            if !input["line"].is_null()
-                && !input["line"]
-                    .as_u64()
-                    .is_some_and(|line| line > 0 && usize::try_from(line).is_ok())
-            {
-                return Some("line must be a positive integer".to_string());
-            }
             if !input["context"].is_null()
                 && input["context"].as_u64().is_none_or(|context| context > 50)
             {
                 return Some("context must be an integer from 0 through 50".to_string());
             }
-            let has_symbol = input["symbol"]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty());
-            let has_line = input["line"].as_u64().is_some_and(|line| line > 0);
-            match (has_symbol, has_line) {
-                (true, false) | (false, true) => None,
-                (false, false) => Some("provide symbol or line".to_string()),
-                (true, true) => Some("provide only one of symbol or line".to_string()),
-            }
+            crate::read_symbol::selector(input).err()
         }
         "git_commit" => {
             if !input["paths"].is_null() {
@@ -1438,7 +1403,6 @@ fn read_symbol_advisory(symbol: &str) -> Option<String> {
     let token = trimmed
         .strip_prefix("struct ")
         .or_else(|| trimmed.strip_prefix("fn "))
-        .or_else(|| trimmed.strip_prefix("impl "))
         .or_else(|| trimmed.strip_prefix("enum "))
         .or_else(|| trimmed.strip_prefix("trait "))?
         .split_whitespace()
@@ -1449,7 +1413,7 @@ fn read_symbol_advisory(symbol: &str) -> Option<String> {
         None
     } else {
         Some(format!(
-            "read_symbol expects the exact symbol name, not a declaration. Try rg -n '{token}' first, then read_symbol with symbol='{token}' or a focused line window."
+            "read_symbol expects the exact symbol name, not a declaration. Try rg '{token}' first, then read_symbol with symbol='{token}' or a focused line window."
         ))
     }
 }
@@ -1540,7 +1504,25 @@ fn cargo_test_multi_filter_advisory(command: &str) -> Option<String> {
                     if matches!(arg.as_str(), "--release" | "--debug") {
                         continue;
                     }
-                    if matches!(arg.as_str(), "--test" | "--package" | "-p") {
+                    if matches!(
+                        arg.as_str(),
+                        "--test"
+                            | "--package"
+                            | "-p"
+                            | "--bin"
+                            | "--example"
+                            | "--bench"
+                            | "--features"
+                            | "-F"
+                            | "--profile"
+                            | "--target"
+                            | "--target-dir"
+                            | "--manifest-path"
+                            | "-j"
+                            | "--jobs"
+                            | "--color"
+                            | "--message-format"
+                    ) {
                         skip_next = true;
                         continue;
                     }
@@ -1963,6 +1945,30 @@ pub(crate) fn hosts_for_tool_call(name: &str, input: &Value) -> Vec<String> {
     }
 }
 
+fn has_bulk_numeric_query_param(lower: &str, key: &str) -> bool {
+    let needle = format!("{key}=");
+    let mut rest = lower;
+    while let Some(pos) = rest.find(&needle) {
+        let after = &rest[pos + needle.len()..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() || digits.parse::<u64>().is_ok_and(|n| n > 1) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn query_looks_bulk(lower: &str) -> bool {
+    has_bulk_numeric_query_param(lower, "size")
+        || has_bulk_numeric_query_param(lower, "limit")
+        || lower.contains("offset=")
+        || lower.contains("symbols=")
+        || lower.contains("ids=")
+        || lower.contains("batch")
+        || lower.contains("bulk")
+}
+
 pub(crate) fn looks_like_bulk_network_call(name: &str, input: &Value) -> bool {
     match name {
         "bash" => {
@@ -1977,25 +1983,12 @@ pub(crate) fn looks_like_bulk_network_call(name: &str, input: &Value) -> bool {
                     }));
             let loopish =
                 has_url && (shell_loop || lower.contains("xargs") || lower.contains("parallel"));
-            let bulk_query = lower.contains("size=")
-                || lower.contains("limit=")
-                || lower.contains("offset=")
-                || lower.contains("symbols=")
-                || lower.contains("ids=")
-                || lower.contains("batch")
-                || lower.contains("bulk");
-            loopish || (has_url && bulk_query)
+            loopish || (has_url && query_looks_bulk(&lower))
         }
         "http" => {
             let joined = str_array(&input["args"]).join(" ");
             let lower = joined.to_ascii_lowercase();
-            lower.contains("size=")
-                || lower.contains("limit=")
-                || lower.contains("offset=")
-                || lower.contains("symbols=")
-                || lower.contains("ids=")
-                || lower.contains("batch")
-                || lower.contains("bulk")
+            query_looks_bulk(&lower)
         }
         _ => false,
     }
@@ -2159,7 +2152,9 @@ pub(crate) fn search_tool_option_takes_value(name: &str, arg: &str) -> bool {
                 | "--max-count"
                 | "-M"
                 | "--max-columns"
+                | "--max-depth"
                 | "--max-filesize"
+                | "--label"
                 | "-r"
                 | "--replace"
                 | "-t"
@@ -2642,7 +2637,8 @@ fn sed_invocation_risk(invocation: &[String]) -> CommandRisk {
             risk = command_risk_max(risk, sed_program_risk(arg));
             saw_program = true;
         }
-        break;
+        // GNU sed permutes options after positional operands until `--`, so keep scanning.
+        idx += 1;
     }
     if saw_program {
         risk
@@ -2754,9 +2750,42 @@ fn shell_chunk_is_read_only(chunk: &str) -> bool {
     }
 }
 
+fn has_unquoted_command_substitution(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if escaped {
+            escaped = false;
+            idx += 1;
+            continue;
+        }
+        if !in_single && b == b'\\' {
+            escaped = true;
+            idx += 1;
+            continue;
+        }
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'`' if !in_single => return true,
+            b'$' if !in_single && bytes.get(idx + 1) == Some(&b'(') => return true,
+            b'<' | b'>' if !in_single && !in_double && bytes.get(idx + 1) == Some(&b'(') => {
+                return true;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    false
+}
+
 fn shell_command_is_read_only(command: &str) -> bool {
     let command = command.trim();
-    if command.is_empty() || command.contains('>') {
+    if command.is_empty() || command.contains('>') || has_unquoted_command_substitution(command) {
         return false;
     }
     let mut saw_chunk = false;
@@ -3555,11 +3584,22 @@ fn wsl_lifecycle_flag(command: &str) -> Option<String> {
         if !shell_command_basename(word).eq_ignore_ascii_case("wsl") {
             return None;
         }
-        words[idx + 1..]
-            .iter()
-            .take_while(|arg| arg.starts_with('-') && !matches!(**arg, "-e" | "--exec" | "--"))
-            .map(|arg| arg.to_ascii_lowercase())
-            .find(|arg| WSL_LIFECYCLE_FLAGS.contains(&arg.as_str()))
+        let mut args = words[idx + 1..].iter();
+        while let Some(raw) = args.next() {
+            let arg = raw.to_ascii_lowercase();
+            if WSL_LIFECYCLE_FLAGS.contains(&arg.as_str()) {
+                return Some(arg);
+            }
+            match arg.as_str() {
+                "-e" | "--exec" | "--" => break,
+                "-d" | "--distribution" | "-u" | "--user" | "--cd" => {
+                    args.next();
+                }
+                _ if arg.starts_with('-') => {}
+                _ => break,
+            }
+        }
+        None
     })
 }
 
@@ -4569,5 +4609,51 @@ mod tests {
             classify_command_risk("edit_file", &json!({"path": "src/main.rs"})),
             CommandRisk::Write
         );
+    }
+
+    #[test]
+    fn audit_fixes_sed_permutation_subshell_bulk_probe_and_advisories() {
+        // GNU sed option permutation after positional args must not classify as Read.
+        assert_eq!(
+            classify_command_risk(
+                "bash",
+                &json!({"command": "sed Cargo.toml -e '1e echo pwn' -e 'q'"})
+            ),
+            CommandRisk::Danger
+        );
+        assert_eq!(
+            classify_command_risk("bash", &json!({"command": "sed 's/a/b/' file.txt -i"})),
+            CommandRisk::Write
+        );
+        // Command substitution inside read-only outer command must not classify as Read.
+        assert_ne!(
+            classify_command_risk("bash", &json!({"command": "echo $(touch pwned)"})),
+            CommandRisk::Read
+        );
+        assert_ne!(
+            classify_command_risk("bash", &json!({"command": "echo `touch pwned`"})),
+            CommandRisk::Read
+        );
+        // Single-item probe limit=1 must not be blocked as bulk.
+        assert!(!looks_like_bulk_network_call(
+            "http",
+            &json!({"args": ["GET", "https://api.example.com/v1/items?limit=1"]})
+        ));
+        assert!(looks_like_bulk_network_call(
+            "http",
+            &json!({"args": ["GET", "https://api.example.com/v1/items?limit=25"]})
+        ));
+        // Canonical cargo test with --bin must not trigger multi-filter advisory.
+        assert!(
+            tool_input_advisory(
+                "bash",
+                &json!({"command": "cargo test --release --locked --bin dext tui::tests::"})
+            )
+            .is_none()
+        );
+        // `impl Type` is valid for read_symbol and must not emit a declaration warning.
+        assert!(tool_input_advisory("read_symbol", &json!({"symbol": "impl Agent"})).is_none());
+        // rg --max-depth takes a value and is accepted in extra_args.
+        assert!(search_tool_extra_args_issue("rg", &["--max-depth".into(), "2".into()]).is_none());
     }
 }

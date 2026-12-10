@@ -1,5 +1,13 @@
 use crate::*;
 
+fn installation_fingerprint_unavailable() -> &'static str {
+    if crate::tool_children_inherit_credentials() {
+        "installation blocked: DEXT_INHERIT_TOOL_CREDENTIALS=1 disables workspace fingerprinting; unset it and rerun verification before installing Dext"
+    } else {
+        "installation blocked: current workspace fingerprint is unavailable; inspect repository state and retry before installing Dext"
+    }
+}
+
 pub(crate) enum Plan {
     Immediate {
         content: String,
@@ -19,13 +27,13 @@ pub(crate) struct PlannedCall {
     pub(crate) summary: String,
     pub(crate) hosts: Vec<String>,
     pub(crate) bulk_network: bool,
-    pub(crate) local_sudo_auth_needed: bool,
     pub(crate) cache_key: Option<String>,
     pub(crate) bash_similarity_key: Option<String>,
     pub(crate) verification_spec: Option<verification::CommandSpec>,
     pub(crate) verification_fingerprint: Option<String>,
     pub(crate) verification_post_fingerprint: Option<String>,
-    pub(crate) prepared_mutation: Option<mutation_preview::PreparedMutation>,
+    pub(crate) deferred_mutation: bool,
+    pub(crate) noop_mutation: bool,
     pub(crate) image_disclosure_target: Option<String>,
     pub(crate) journal_record_id: Option<String>,
     pub(crate) plan: Plan,
@@ -89,6 +97,141 @@ fn command_install_target_status(command: &str, root: &Path) -> Option<Option<bo
 }
 
 impl Agent {
+    fn approve_round_call(
+        &mut self,
+        name: &str,
+        input: &Value,
+        prepared: Option<&mutation_preview::PreparedMutation>,
+        denied_signatures: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        let signature = format!("{name}\n{input}");
+        let needs_permission = self.tool_needs_permission(name);
+        if !(self.deny_tools.contains(name)
+            || denied_signatures.contains(&signature)
+            || needs_permission && self.approval_profile == ApprovalProfile::Never)
+        {
+            if !needs_permission || self.tool_auto_approved(name, input) {
+                return Ok(());
+            }
+            if self.preview_mode != MutationPreviewMode::Off
+                && let Some(prepared) = prepared
+            {
+                self.sink
+                    .emit(AgentEvent::Info(format_preview(&prepared.preview())));
+            }
+            match self.sink.request_permission(name, input) {
+                Choice::Once => return Ok(()),
+                Choice::Always => {
+                    self.allowed.insert(name.to_string());
+                    return Ok(());
+                }
+                Choice::Deny => {}
+            }
+        }
+        denied_signatures.insert(signature);
+        Err("permission denied by user — do not retry this tool call; ask the user instead".into())
+    }
+
+    fn run_pre_tool_hooks(&self, name: &str, input_str: &str, id: &str) -> Result<(), String> {
+        if self.hooks.pre_tool.is_empty() {
+            return Ok(());
+        }
+        let input_redacted = self.privacy.redact_text(input_str).text;
+        let env = [
+            ("DEXT_TOOL_NAME", name),
+            ("DEXT_TOOL_INPUT", input_redacted.as_str()),
+            ("DEXT_TOOL_CALL_ID", id),
+            (
+                "DEXT_SESSION_ID",
+                if self.session_enabled {
+                    self.session_id.as_str()
+                } else {
+                    ""
+                },
+            ),
+        ];
+        for (out, code, _) in self.hooks.fire(
+            "pre_tool",
+            name,
+            &env,
+            &self.pack_hook_env,
+            &self.sandbox_root,
+            self.sandbox_profile(),
+        ) {
+            if code != 0 {
+                return Err(format!(
+                    "pre_tool hook blocked (exit {code}):\n{}",
+                    out.trim()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_round_mutation(
+        &mut self,
+        call: &PlannedCall,
+        denied_signatures: &mut HashSet<String>,
+        hooks_approved: bool,
+    ) -> Result<mutation_preview::PreparedMutation, String> {
+        let name = call.name.as_str();
+        let input = &call.input;
+        if let Some(error) = self
+            .sandbox_policy_denial(name, input)
+            .or_else(|| self.privacy.path_denial(name, input, &self.sandbox_root))
+        {
+            return Err(error);
+        }
+        let mut prepared =
+            mutation_preview::prepare_tool_mutation(name, input, &self.sandbox_root)?
+                .ok_or("internal error: missing prepared file mutation")?;
+        if privacy::is_recall_memory_file(prepared.path()) {
+            prepared.rewrite_after_text(|text| self.privacy.redact_text(text).text);
+            if prepared.after_text().len() > privacy::RECALL_MEMORY_MAX_BYTES {
+                return Err(format!(
+                    "recall.md would exceed the {}-byte working-memory cap; prune lower-value entries in the same edit",
+                    privacy::RECALL_MEMORY_MAX_BYTES
+                ));
+            }
+        }
+        self.approve_round_call(name, input, Some(&prepared), denied_signatures)?;
+        if hooks_approved && !self.interrupt.load(Ordering::SeqCst) {
+            self.run_pre_tool_hooks(name, &call.input_str, &call.tool_use_id)?;
+        }
+        Ok(prepared)
+    }
+
+    fn advance_mutation_phase(
+        &mut self,
+        turn_state: &mut orchestrator::TurnRuntimeState,
+        apply_fixes: bool,
+    ) {
+        let trigger = if apply_fixes {
+            orchestrator::PhaseTrigger::Fix
+        } else {
+            orchestrator::PhaseTrigger::DeliverableWrite
+        };
+        if let Some((_, msg)) = turn_state.advance_phase(trigger) {
+            self.set_work_phase(turn_state.phase().label());
+            self.sink.emit(AgentEvent::Info(format!(
+                "[phase:{}] {msg}",
+                turn_state.phase().label()
+            )));
+        }
+    }
+
+    async fn tool_verification_fingerprint(&self, directory: Option<PathBuf>) -> Option<String> {
+        let directory = directory?;
+        let pack_env = self.pack_hook_env.clone();
+        let profile = self.sandbox_profile;
+        tokio::task::spawn_blocking(move || {
+            verification::workspace_fingerprint_for_tool(&directory, &pack_env, profile.as_str())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn prepare_approved_image_call(
         &mut self,
         input: &mut Value,
@@ -286,11 +429,13 @@ impl Agent {
             let event_call_id = normalize_tool_call_id(&id, 0, ordinal);
             let input_str = journal_input.to_string();
             let summary = summarize_call(&name, &input);
-            let call_sig = format!("{name}\n{input}");
             let hosts = tool_policy::hosts_for_tool_call(&name, &input);
             let bulk_network = tool_policy::looks_like_bulk_network_call(&name, &input);
             let cache_key = orchestrator::network_cache_key(&name, &input);
-            let bash_similarity_key = if name == "bash" {
+            let verification_spec = (name == "bash")
+                .then(|| input["command"].as_str().and_then(verification::classify))
+                .flatten();
+            let bash_similarity_key = if name == "bash" && verification_spec.is_none() {
                 Some(orchestrator::normalize_bash_similarity_key(
                     input["command"].as_str().unwrap_or(""),
                 ))
@@ -300,27 +445,6 @@ impl Agent {
                 None
             };
 
-            let bash_mutates = name == "bash"
-                && input["command"]
-                    .as_str()
-                    .is_some_and(orchestrator::bash_command_likely_mutates_files);
-            let verification_spec = (name == "bash")
-                .then(|| input["command"].as_str().and_then(verification::classify))
-                .flatten();
-            let verification_directory = verification_spec
-                .as_ref()
-                .and_then(|spec| spec.effective_directory(&self.sandbox_root));
-            let verification_fingerprint =
-                verification_directory.as_deref().and_then(|directory| {
-                    verification::workspace_fingerprint_for_tool(
-                        directory,
-                        &self.pack_hook_env,
-                        self.sandbox_profile.as_str(),
-                    )
-                });
-            let verification_gate_eligible = verification_directory
-                .as_deref()
-                .is_some_and(verification::is_git_toplevel);
             let noncanonical_dext_install = name == "bash"
                 && dext_checkout
                 && input["command"].as_str().is_some_and(|command| {
@@ -336,8 +460,7 @@ impl Agent {
                     content: content.clone(),
                     is_error: Some(true),
                 });
-            let mut local_sudo_auth_needed = false;
-            let mut prepared_mutation: Option<mutation_preview::PreparedMutation> = None;
+            let deferred_mutation = ACTION_CONTRACT_MUTATING_TOOL_NAMES.contains(&name.as_str());
             let mut image_disclosure_target: Option<String> = None;
             let journal_record_id: Option<String> = None;
 
@@ -345,79 +468,6 @@ impl Agent {
                 plan = Some(Plan::Immediate {
                     content: "installation blocked: installing Dext requires the standalone canonical command `cargo install --path . --force --locked` from the checkout directory"
                         .to_string(),
-                    is_error: Some(true),
-                });
-            }
-
-            if plan.is_none()
-                && let Some(spec) = verification_spec.as_ref()
-            {
-                if spec.is_install() && dext_checkout && !verification_gate_eligible {
-                    plan = Some(Plan::Immediate {
-                        content: "installation blocked: Dext must be installed from the Git checkout top-level"
-                            .to_string(),
-                        is_error: Some(true),
-                    });
-                }
-                if plan.is_none()
-                    && spec.is_install()
-                    && dext_checkout
-                    && verification_fingerprint.is_none()
-                {
-                    plan = Some(Plan::Immediate {
-                        content: "installation blocked: current workspace fingerprint is unavailable; inspect repository state and retry before installing Dext".to_string(),
-                        is_error: Some(true),
-                    });
-                }
-                if plan.is_none()
-                    && let Some(fingerprint) = verification_fingerprint.as_deref()
-                {
-                    let full_ready = self.work_ledger.required_gates_passed(fingerprint);
-                    if spec.is_install() && dext_checkout && !full_ready {
-                        plan = Some(Plan::Immediate {
-                            content: "installation blocked: the required Dext verification gates have not all passed for the current workspace fingerprint".to_string(),
-                            is_error: Some(true),
-                        });
-                    } else if verification_cache_allowed
-                        && !spec.is_install()
-                        && let Some(record) =
-                            self.work_ledger.cached_verification(spec, fingerprint)
-                    {
-                        plan = Some(Plan::Immediate {
-                            content: format!(
-                                "verification cache hit: {} already {} for workspace {}{}",
-                                record.name,
-                                record.status,
-                                &fingerprint[..12.min(fingerprint.len())],
-                                record
-                                    .artifact
-                                    .as_ref()
-                                    .map(|path| format!("; artifact={path}"))
-                                    .unwrap_or_default()
-                            ),
-                            is_error: Some(record.status != "passed"),
-                        });
-                    }
-                }
-                if plan.is_none()
-                    && let Some(message) = self.work_ledger.code_loop.guard("V")
-                {
-                    plan = Some(Plan::Immediate {
-                        content: message,
-                        is_error: Some(true),
-                    });
-                }
-            }
-
-            let planned_mutation =
-                matches!(name.as_str(), "write_file" | "edit_file" | "multi_edit")
-                    || bash_mutates && verification_spec.is_none();
-            if plan.is_none()
-                && planned_mutation
-                && let Some(message) = self.work_ledger.code_loop.guard("M")
-            {
-                plan = Some(Plan::Immediate {
-                    content: message,
                     is_error: Some(true),
                 });
             }
@@ -523,35 +573,6 @@ impl Agent {
                 });
             }
 
-            if plan.is_none() {
-                match mutation_preview::prepare_tool_mutation(&name, &input, &self.sandbox_root) {
-                    Ok(mut prepared) => {
-                        if let Some(mutation) = prepared.as_mut()
-                            && privacy::is_recall_memory_file(mutation.path())
-                        {
-                            mutation.rewrite_after_text(|text| self.privacy.redact_text(text).text);
-                            if mutation.after_text().len() > privacy::RECALL_MEMORY_MAX_BYTES {
-                                plan = Some(Plan::Immediate {
-                                    content: format!(
-                                        "recall.md would exceed the {}-byte working-memory cap; prune lower-value entries in the same edit",
-                                        privacy::RECALL_MEMORY_MAX_BYTES
-                                    ),
-                                    is_error: Some(true),
-                                });
-                                prepared = None;
-                            }
-                        }
-                        prepared_mutation = prepared;
-                    }
-                    Err(message) => {
-                        plan = Some(Plan::Immediate {
-                            content: message,
-                            is_error: Some(true),
-                        });
-                    }
-                }
-            }
-
             if plan.is_none()
                 && name == "read_image"
                 && let Err(content) = image::validate_workspace_path(&self.sandbox_root, &input)
@@ -569,96 +590,38 @@ impl Agent {
             }
 
             if plan.is_none() {
-                let approved = if self.deny_tools.contains(&name)
-                    || denied_signatures.contains(&call_sig)
-                    || (self.tool_needs_permission(&name)
-                        && self.approval_profile == ApprovalProfile::Never)
-                {
-                    false
-                } else if self.tool_needs_permission(&name)
-                    && !self.tool_auto_approved(&name, &input)
-                {
-                    // The preview and executor share the same prepared mutation.
-                    if self.preview_mode != MutationPreviewMode::Off
-                        && let Some(prepared) = prepared_mutation.as_ref()
-                    {
-                        self.sink
-                            .emit(AgentEvent::Info(format_preview(&prepared.preview())));
-                    }
-                    match self.sink.request_permission(&name, &input) {
-                        Choice::Once => true,
-                        Choice::Always => {
-                            self.allowed.insert(name.clone());
-                            true
-                        }
-                        Choice::Deny => false,
-                    }
+                if deferred_mutation || verification_spec.is_some() {
+                    plan = Some(Plan::Builtin);
                 } else {
-                    true
-                };
-
-                if approved && name == "git_commit" && !hooks_approval_decided {
-                    hooks_approved = git_commit_hooks_approved(self);
-                    hooks_approval_decided = true;
-                }
-
-                if !approved {
-                    denied_signatures.insert(call_sig.clone());
-                    plan = Some(Plan::Immediate {
-                        content: "permission denied by user — do not retry this tool call; ask the user instead".to_string(),
-                        is_error: Some(true),
-                    });
-                } else {
-                    let input_redacted = self.privacy.redact_text(&input_str).text;
-                    let pre_env = [
-                        ("DEXT_TOOL_NAME", name.as_str()),
-                        ("DEXT_TOOL_INPUT", input_redacted.as_str()),
-                        ("DEXT_TOOL_CALL_ID", id.as_str()),
-                        (
-                            "DEXT_SESSION_ID",
-                            if self.session_enabled {
-                                self.session_id.as_str()
-                            } else {
-                                ""
+                    plan = Some(
+                        match self.approve_round_call(&name, &input, None, &mut denied_signatures) {
+                            Ok(()) => {
+                                if name == "git_commit" && !hooks_approval_decided {
+                                    hooks_approved = git_commit_hooks_approved(self);
+                                    hooks_approval_decided = true;
+                                }
+                                let pre_hook = if hooks_approved {
+                                    self.run_pre_tool_hooks(&name, &input_str, &id)
+                                } else {
+                                    Ok(())
+                                };
+                                match pre_hook {
+                                    Err(content) => Plan::Immediate {
+                                        content,
+                                        is_error: Some(true),
+                                    },
+                                    Ok(()) if self.active_runtime_tool(&name).is_some() => {
+                                        Plan::Runtime
+                                    }
+                                    Ok(()) => Plan::Builtin,
+                                }
+                            }
+                            Err(content) => Plan::Immediate {
+                                content,
+                                is_error: Some(true),
                             },
-                        ),
-                    ];
-                    let mut blocked: Option<String> = None;
-                    if hooks_approved {
-                        for (out, code, _) in self.hooks.fire(
-                            "pre_tool",
-                            &name,
-                            &pre_env,
-                            &self.pack_hook_env,
-                            &self.sandbox_root,
-                            self.sandbox_profile(),
-                        ) {
-                            if code != 0 {
-                                blocked = Some(format!(
-                                    "pre_tool hook blocked (exit {code}):\n{}",
-                                    out.trim()
-                                ));
-                                break;
-                            }
-                        }
-                    }
-                    plan = Some(match blocked {
-                        Some(msg) => Plan::Immediate {
-                            content: msg,
-                            is_error: Some(true),
                         },
-                        None => {
-                            local_sudo_auth_needed = name == "bash"
-                                && tool_policy::command_invokes_sudo(
-                                    input["command"].as_str().unwrap_or(""),
-                                );
-                            if self.active_runtime_tool(&name).is_some() {
-                                Plan::Runtime
-                            } else {
-                                Plan::Builtin
-                            }
-                        }
-                    });
+                    );
                 }
             }
 
@@ -676,18 +639,10 @@ impl Agent {
                 )));
             }
             if matches!(plan, Plan::Builtin | Plan::Runtime)
+                && !deferred_mutation
                 && self.tool_is_side_effect_capable(&name)
-                && let Some((_, msg)) = turn_state.advance_phase(if objective_apply_fixes_allowed {
-                    orchestrator::PhaseTrigger::Fix
-                } else {
-                    orchestrator::PhaseTrigger::DeliverableWrite
-                })
             {
-                self.set_work_phase(turn_state.phase().label());
-                self.sink.emit(AgentEvent::Info(format!(
-                    "[phase:{}] {msg}",
-                    turn_state.phase().label()
-                )));
+                self.advance_mutation_phase(turn_state, objective_apply_fixes_allowed);
             }
 
             plans.push(PlannedCall {
@@ -700,13 +655,13 @@ impl Agent {
                 summary,
                 hosts,
                 bulk_network,
-                local_sudo_auth_needed,
                 cache_key,
                 bash_similarity_key,
                 verification_spec,
-                verification_fingerprint,
+                verification_fingerprint: None,
                 verification_post_fingerprint: None,
-                prepared_mutation,
+                deferred_mutation,
+                noop_mutation: false,
                 image_disclosure_target,
                 journal_record_id,
                 plan,
@@ -746,17 +701,7 @@ impl Agent {
             });
         }
 
-        let builtin_indices: Vec<usize> = plans
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, p)| {
-                if matches!(p.plan, Plan::Builtin | Plan::Runtime) {
-                    Some(idx)
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let builtin_indices = &runnable_indices;
         let mut builtin_started_at: HashMap<usize, std::time::Instant> = HashMap::new();
         // Calls that executed while a git credential was installed: only
         // their auth failures mean the credential itself was rejected.
@@ -765,10 +710,9 @@ impl Agent {
             .iter()
             .map(|idx| plans[*idx].name.as_str())
             .collect();
-        let parallel_builtin_round = builtin_indices
-            .iter()
-            .all(|idx| matches!(plans[*idx].plan, Plan::Builtin))
-            && should_parallelize_builtin_tools(&builtin_names);
+        let parallel_builtin_round = builtin_indices.iter().all(|idx| {
+            matches!(plans[*idx].plan, Plan::Builtin) && plans[*idx].verification_spec.is_none()
+        }) && should_parallelize_builtin_tools(&builtin_names);
         debug_assert!(
             !parallel_builtin_round
                 || builtin_indices
@@ -903,22 +847,22 @@ impl Agent {
                 }
             }
         } else {
-            for idx in builtin_indices {
+            for &idx in builtin_indices {
                 let root = self.sandbox_root.clone();
                 let n = plans[idx].name.clone();
                 let mut inp = plans[idx].input.clone();
                 let summary = plans[idx].summary.clone();
                 let session_id = self.session_id.clone();
-                let local_sudo_auth_needed = plans[idx].local_sudo_auth_needed;
+                if self.interrupt.load(Ordering::SeqCst) {
+                    builtin_outputs.insert(
+                        idx,
+                        Err(format!("{n} was not executed: interrupted by user")),
+                    );
+                    continue;
+                }
                 if let Some(spec) = plans[idx].verification_spec.clone() {
                     let directory = spec.effective_directory(&root);
-                    let fingerprint = directory.as_deref().and_then(|directory| {
-                        verification::workspace_fingerprint_for_tool(
-                            directory,
-                            &self.pack_hook_env,
-                            self.sandbox_profile.as_str(),
-                        )
-                    });
+                    let fingerprint = self.tool_verification_fingerprint(directory.clone()).await;
                     plans[idx].verification_fingerprint = fingerprint.clone();
                     let install_error = spec
                         .is_install()
@@ -937,7 +881,7 @@ impl Agent {
                                     );
                                 }
                                 match fingerprint.as_deref() {
-                                    None => Some("installation blocked: current workspace fingerprint is unavailable; inspect repository state and retry before installing Dext".to_string()),
+                                    None => Some(installation_fingerprint_unavailable().to_string()),
                                     Some(value) if !self.work_ledger.required_gates_passed(value) => Some("installation blocked: the required Dext verification gates have not all passed for the current workspace fingerprint".to_string()),
                                     Some(_) => None,
                                 }
@@ -946,9 +890,85 @@ impl Agent {
                             }
                         })
                         .flatten();
+                    let cached = if verification_cache_allowed && !spec.is_install() {
+                        fingerprint.as_deref().and_then(|value| {
+                            self.work_ledger.cached_verification(&spec, value).map(|record| {
+                                format!(
+                                    "verification cache hit: {} already passed for workspace {}{}",
+                                    record.name,
+                                    &value[..12.min(value.len())],
+                                    record.artifact.as_ref().map(|path| format!("; artifact={path}")).unwrap_or_default()
+                                )
+                            })
+                        })
+                    } else {
+                        None
+                    };
                     if let Some(message) = install_error {
                         builtin_outputs.insert(idx, Err(message));
                         continue;
+                    }
+                    if let Some(message) = cached {
+                        builtin_outputs.insert(idx, Ok(message));
+                        continue;
+                    }
+                    if let Some(value) = fingerprint.as_deref()
+                        && verification_cache_allowed
+                        && verification::repeated_unchanged_failure(
+                            &self.work_ledger.verification,
+                            &spec,
+                            value,
+                        )
+                    {
+                        builtin_outputs.insert(idx, Err("coding loop guard: this verification failed repeatedly for the same workspace and command. Inspect the previous failure, change the workspace, or choose a different test target before retrying.".into()));
+                        continue;
+                    }
+                    let admission = self
+                        .approve_round_call(&n, &inp, None, &mut denied_signatures)
+                        .and_then(|()| {
+                            if hooks_approved && !self.interrupt.load(Ordering::SeqCst) {
+                                self.run_pre_tool_hooks(
+                                    &n,
+                                    &plans[idx].input_str,
+                                    &plans[idx].tool_use_id,
+                                )
+                            } else {
+                                Ok(())
+                            }
+                        });
+                    if let Err(error) = admission {
+                        builtin_outputs.insert(idx, Err(error));
+                        continue;
+                    }
+                    if spec.is_install() || hooks_approved && !self.hooks.pre_tool.is_empty() {
+                        let directory = spec.effective_directory(&root);
+                        let current = self.tool_verification_fingerprint(directory.clone()).await;
+                        if spec.is_install()
+                            && command_installs_dext(inp["command"].as_str().unwrap_or(""), &root)
+                        {
+                            let message = match current.as_deref() {
+                                _ if !directory
+                                    .as_deref()
+                                    .is_some_and(verification::is_git_toplevel) =>
+                                {
+                                    Some(
+                                        "installation blocked: Dext must be installed from the Git checkout top-level",
+                                    )
+                                }
+                                None => Some(installation_fingerprint_unavailable()),
+                                Some(value) if !self.work_ledger.required_gates_passed(value) => {
+                                    Some(
+                                        "installation blocked: the required Dext verification gates have not all passed for the current workspace fingerprint",
+                                    )
+                                }
+                                _ => None,
+                            };
+                            if let Some(message) = message {
+                                builtin_outputs.insert(idx, Err(message.to_string()));
+                                continue;
+                            }
+                        }
+                        plans[idx].verification_fingerprint = current;
                     }
                 }
                 if !journal_terminal_errors.is_empty() {
@@ -960,9 +980,44 @@ impl Agent {
                     );
                     continue;
                 }
+                // Prepare and approve the exact bytes the executor will use, after
+                // preceding calls have finished. Never re-prepare after approval.
+                let prepared_mutation = if plans[idx].deferred_mutation {
+                    match self.prepare_round_mutation(
+                        &plans[idx],
+                        &mut denied_signatures,
+                        hooks_approved,
+                    ) {
+                        Ok(prepared) => {
+                            plans[idx].noop_mutation = !prepared.is_new_file()
+                                && prepared.before_text() == prepared.after_text();
+                            if !plans[idx].noop_mutation {
+                                self.advance_mutation_phase(
+                                    turn_state,
+                                    objective_apply_fixes_allowed,
+                                );
+                            }
+                            Some(prepared)
+                        }
+                        Err(error) => {
+                            builtin_outputs.insert(idx, Err(error));
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                if self.interrupt.load(Ordering::SeqCst) {
+                    builtin_outputs.insert(
+                        idx,
+                        Err(format!("{n} was not executed: interrupted by user")),
+                    );
+                    continue;
+                }
                 // Sequential dispatch is the mutation boundary: a later call in
                 // the same round must checkpoint state produced by earlier calls.
                 if self.tool_is_side_effect_capable(&n)
+                    && !plans[idx].noop_mutation
                     && let Err(error) = self.maybe_create_tool_checkpoint(&n, &inp)
                 {
                     builtin_outputs.insert(
@@ -1028,8 +1083,9 @@ impl Agent {
                     summary: summary.clone(),
                 });
                 self.append_latest_log("tool_start", &summary);
-                builtin_started_at.insert(idx, std::time::Instant::now());
-                let mut local_sudo_auth = if local_sudo_auth_needed {
+                let mut local_sudo_auth = if n == "bash"
+                    && tool_policy::command_invokes_sudo(inp["command"].as_str().unwrap_or(""))
+                {
                     match prepare_local_sudo_auth(&root, &session_id).await {
                         Ok(auth) => auth,
                         Err(e) => {
@@ -1054,18 +1110,23 @@ impl Agent {
                 if let Some(auth) = local_sudo_auth.as_mut() {
                     auth.prompt_requests = Some(sudo_requests);
                 }
-                let live_output =
-                    live_output_for_tool(self.sink.as_ref(), &plans[idx].event_call_id, &n, &inp);
+                let is_runtime = matches!(plans[idx].plan, Plan::Runtime);
+                let live_output = live_output_for_tool(
+                    self.sink.as_ref(),
+                    &plans[idx].event_call_id,
+                    &n,
+                    is_runtime,
+                );
                 let git_credential_for_call =
                     stored_git_credential_for_bash_call(&n, &inp, self.git_credential.as_ref());
                 if git_credential_for_call.is_some() {
                     builtin_git_cred_used.insert(idx);
                 }
-                let prepared_mutation = plans[idx].prepared_mutation.take();
                 let mut call_env = self.pack_hook_env.clone();
                 call_env.push(("DEXT_TOOL_CALL_ID".into(), plans[idx].tool_use_id.clone()));
-                let r = if matches!(plans[idx].plan, Plan::Runtime) {
-                    self.execute_pack_runtime_tool(&n, &inp, &turn_id, iterations)
+                builtin_started_at.insert(idx, std::time::Instant::now());
+                let r = if is_runtime {
+                    self.execute_pack_runtime_tool(&n, &inp, &turn_id, iterations, live_output)
                         .await
                 } else {
                     execute_with_sudo_prompts(
@@ -1090,6 +1151,11 @@ impl Agent {
                     )
                     .await
                 };
+                if (is_runtime || n == "bash" || self.tool_is_side_effect_capable(&n))
+                    && let Ok(mut cache) = read_cache.lock()
+                {
+                    cache.clear();
+                }
                 let r = if n == "read_image" {
                     r.and_then(|content| {
                         let result = serde_json::from_str::<image::ReadImageResult>(&content)
@@ -1101,20 +1167,6 @@ impl Agent {
                 } else {
                     r
                 };
-                if multi_verification_batch
-                    && let Some(spec) = plans[idx].verification_spec.as_ref()
-                {
-                    plans[idx].verification_post_fingerprint = spec
-                        .effective_directory(&root)
-                        .as_deref()
-                        .and_then(|directory| {
-                            verification::workspace_fingerprint_for_tool(
-                                directory,
-                                &self.pack_hook_env,
-                                self.sandbox_profile.as_str(),
-                            )
-                        });
-                }
                 if let Some(error) = persist_tool_journal_terminal(
                     &root,
                     &session_id,
@@ -1123,6 +1175,13 @@ impl Agent {
                     &r,
                 ) {
                     journal_terminal_errors.push(error);
+                }
+                if multi_verification_batch
+                    && let Some(spec) = plans[idx].verification_spec.as_ref()
+                {
+                    plans[idx].verification_post_fingerprint = self
+                        .tool_verification_fingerprint(spec.effective_directory(&root))
+                        .await;
                 }
                 builtin_outputs.insert(idx, r);
             }
@@ -1141,26 +1200,26 @@ impl Agent {
                 event_call_id,
                 name,
                 input,
-                journal_input: _journal_input,
+                journal_input,
                 input_str,
                 summary,
                 hosts,
                 bulk_network: _bulk_network,
-                local_sudo_auth_needed: _local_sudo_auth_needed,
                 cache_key,
                 bash_similarity_key,
                 verification_spec,
                 verification_fingerprint,
                 verification_post_fingerprint,
-                prepared_mutation: _prepared_mutation,
+                deferred_mutation: _,
+                noop_mutation,
                 image_disclosure_target,
                 journal_record_id: _journal_record_id,
                 plan,
             } = p;
 
             let started_at = builtin_started_at.remove(&idx);
-            let ran_tool = matches!(plan, Plan::Builtin | Plan::Runtime);
-            let ran_runtime = matches!(plan, Plan::Runtime);
+            let ran_tool = started_at.is_some();
+            let ran_runtime = ran_tool && matches!(plan, Plan::Runtime);
             let ui_summary = summary.clone();
             let mut followup_warnings: Vec<String> = Vec::new();
             let mut provider_runtime_notes: Vec<String> = Vec::new();
@@ -1222,23 +1281,23 @@ impl Agent {
                 );
             }
 
-            let post_tool_result = self.privacy.redact_text(&content).text;
-            let post_tool_input = self.privacy.redact_text(&input_str).text;
-            let post_env = [
-                ("DEXT_TOOL_NAME", name.as_str()),
-                ("DEXT_TOOL_INPUT", post_tool_input.as_str()),
-                ("DEXT_TOOL_RESULT", post_tool_result.as_str()),
-                ("DEXT_TOOL_CALL_ID", tool_use_id.as_str()),
-                (
-                    "DEXT_SESSION_ID",
-                    if self.session_enabled {
-                        self.session_id.as_str()
-                    } else {
-                        ""
-                    },
-                ),
-            ];
-            if hooks_approved {
+            if ran_tool && hooks_approved && !self.hooks.post_tool.is_empty() {
+                let post_tool_result = self.privacy.redact_text(&content).text;
+                let post_tool_input = self.privacy.redact_text(&input_str).text;
+                let post_env = [
+                    ("DEXT_TOOL_NAME", name.as_str()),
+                    ("DEXT_TOOL_INPUT", post_tool_input.as_str()),
+                    ("DEXT_TOOL_RESULT", post_tool_result.as_str()),
+                    ("DEXT_TOOL_CALL_ID", tool_use_id.as_str()),
+                    (
+                        "DEXT_SESSION_ID",
+                        if self.session_enabled {
+                            self.session_id.as_str()
+                        } else {
+                            ""
+                        },
+                    ),
+                ];
                 for (out, _code, _) in self.hooks.fire(
                     "post_tool",
                     &name,
@@ -1273,20 +1332,16 @@ impl Agent {
             }
             if ok
                 && ran_tool
-                && name == "git_diff"
-                && input["stat"].as_bool() != Some(true)
-                && !content.trim().is_empty()
-            {
-                self.work_ledger.code_loop.note_review();
-            }
-            if ok && ran_tool && matches!(name.as_str(), "write_file" | "edit_file" | "multi_edit")
+                && !noop_mutation
+                && ACTION_CONTRACT_MUTATING_TOOL_NAMES.contains(&name.as_str())
             {
                 self.work_ledger_note_file_change(&input);
             }
             if ok
                 && ran_tool
                 && (ran_runtime && self.tool_is_side_effect_capable(&name)
-                    || ACTION_CONTRACT_MUTATING_TOOL_NAMES.contains(&name.as_str())
+                    || !noop_mutation
+                        && ACTION_CONTRACT_MUTATING_TOOL_NAMES.contains(&name.as_str())
                     || name == "bash"
                         && input["command"]
                             .as_str()
@@ -1298,20 +1353,21 @@ impl Agent {
             }
             let privacy_redaction = self.privacy.apply_tool_output(&name, &input, content);
             content = privacy_redaction.text;
-            let observation =
-                turn_state.record_external_outcome(orchestrator::ExternalOutcomeInput {
-                    tool_name: &name,
-                    hosts: &hosts,
-                    cache_key: cache_key.as_deref(),
-                    bash_similarity_key: bash_similarity_key.as_deref(),
-                    command: input["command"].as_str(),
-                    content: &mut content,
-                    is_error,
-                });
-            emit_external_telemetry(self.sink.as_mut(), turn_state);
-            round_external_failures =
-                round_external_failures.saturating_add(observation.round_external_failures);
-            followup_warnings.extend(observation.followup_warnings);
+            if ran_tool {
+                let observation =
+                    turn_state.record_external_outcome(orchestrator::ExternalOutcomeInput {
+                        tool_name: &name,
+                        hosts: &hosts,
+                        cache_key: cache_key.as_deref(),
+                        bash_similarity_key: bash_similarity_key.as_deref(),
+                        content: &mut content,
+                        is_error,
+                    });
+                emit_external_telemetry(self.sink.as_mut(), turn_state);
+                round_external_failures =
+                    round_external_failures.saturating_add(observation.round_external_failures);
+                followup_warnings.extend(observation.followup_warnings);
+            }
             insert_runtime_notes(&mut content, &provider_runtime_notes);
 
             if runnable_set.contains(&idx) {
@@ -1345,9 +1401,7 @@ impl Agent {
             let verification_command = if !ran_runtime && matches!(name.as_str(), "bash" | "csvkit")
             {
                 if name == "bash" {
-                    serde_json::from_str::<Value>(&input_str)
-                        .ok()
-                        .and_then(|v| v["command"].as_str().map(String::from))
+                    journal_input["command"].as_str().map(String::from)
                 } else {
                     Some(ui_summary.clone())
                 }
@@ -1363,15 +1417,8 @@ impl Agent {
                 let post_fingerprint = if multi_verification_batch {
                     verification_post_fingerprint
                 } else {
-                    spec.effective_directory(&self.sandbox_root)
-                        .as_deref()
-                        .and_then(|directory| {
-                            verification::workspace_fingerprint_for_tool(
-                                directory,
-                                &self.pack_hook_env,
-                                self.sandbox_profile.as_str(),
-                            )
-                        })
+                    self.tool_verification_fingerprint(spec.effective_directory(&self.sandbox_root))
+                        .await
                 };
                 let fingerprint = verification_fingerprint.clone().unwrap_or_default();
                 let duration = started_at
@@ -1403,20 +1450,9 @@ impl Agent {
                 artifact_display = artifact.as_ref().map(|p| p.display().to_string());
                 verification_status = Some(status.to_string());
                 let scope = spec.scope_label();
-                self.work_ledger.code_loop.note_verification(
-                    if spec
-                        .scopes
-                        .iter()
-                        .any(|scope| verification::REQUIRED_GATES.contains(scope))
-                    {
-                        "full"
-                    } else {
-                        "focused"
-                    },
-                );
                 self.work_ledger.verification.push(VerificationRecord {
                     evidence_version: verification::EVIDENCE_VERSION,
-                    reusable: true,
+                    reusable: status != "failed" || verification_fingerprint == post_fingerprint,
                     gate_eligible: spec
                         .scopes
                         .iter()
@@ -1461,8 +1497,16 @@ impl Agent {
                 Some(self.context_window_tokens()),
                 self.context_mode,
             );
-            let result_status =
-                verification_status.unwrap_or_else(|| if ok { "ok" } else { "error" }.to_string());
+            let result_status = verification_status.unwrap_or_else(|| {
+                if ok && noop_mutation {
+                    "unchanged"
+                } else if ok {
+                    "ok"
+                } else {
+                    "error"
+                }
+                .to_string()
+            });
             let exit_code = parse_tool_exit_code(&name, ok, &content);
             let result_duration_ms = started_at.map(|t| millis_u64(t.elapsed()));
             let result_artifact = artifact_display.clone();

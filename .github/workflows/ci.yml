@@ -23,6 +23,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Cache Cargo build dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Check Unix installer
@@ -75,8 +79,6 @@ jobs:
         run: python3 scripts/validate_pages.py docs
       - name: Run Clippy
         run: cargo clippy -p dext --all-targets --all-features --locked --no-deps -- -D warnings
-      - name: Test Dext TUI integration
-        run: 'cargo test --release --locked --bin dext tui::tests::'
       - name: Compile benchmarks
         if: runner.os == 'Linux'
         run: cargo bench --no-run --locked
@@ -102,6 +104,3 @@ jobs:
       - name: Run Windows ConPTY smoke test
         if: runner.os == 'Windows'
         run: cargo test --release --locked --test tui_smoke_windows -- --nocapture
-      - name: Run Unix TUI smoke tests
-        if: runner.os != 'Windows'
-        run: cargo test --release --locked --test tui_smoke -- --nocapture

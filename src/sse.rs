@@ -32,7 +32,7 @@ impl SseDecoder {
             let take = available.min(chunk.len());
             self.buffer.extend_from_slice(&chunk[..take]);
             chunk = &chunk[take..];
-            frames.extend(self.drain_complete_frames()?);
+            self.drain_complete_frames(&mut frames)?;
             if self.buffer.len() == buffer_limit {
                 return Err(frame_too_large(self.cap));
             }
@@ -41,7 +41,8 @@ impl SseDecoder {
     }
 
     pub fn finish(mut self) -> Result<Vec<SseFrame>> {
-        let mut frames = self.drain_complete_frames()?;
+        let mut frames = Vec::new();
+        self.drain_complete_frames(&mut frames)?;
         if !self.buffer.is_empty() {
             if self.buffer.len() > self.cap {
                 return Err(frame_too_large(self.cap));
@@ -55,8 +56,7 @@ impl SseDecoder {
         Ok(frames)
     }
 
-    fn drain_complete_frames(&mut self) -> Result<Vec<SseFrame>> {
-        let mut frames = Vec::new();
+    fn drain_complete_frames(&mut self, frames: &mut Vec<SseFrame>) -> Result<()> {
         let mut consumed = 0;
         // Retain overlap for LF/CRLF delimiters split across transport chunks.
         let mut scan_from = self.scanned.saturating_sub(3);
@@ -72,7 +72,7 @@ impl SseDecoder {
             self.buffer.drain(..consumed);
         }
         self.scanned = self.buffer.len();
-        Ok(frames)
+        Ok(())
     }
 }
 
@@ -84,7 +84,7 @@ fn parse_frame(raw: &[u8]) -> Result<SseFrame> {
     let text = std::str::from_utf8(raw)
         .map_err(|_| anyhow!("stream protocol error [sse/frame]: event is not valid UTF-8"))?;
     let mut event = None;
-    let mut data_lines = Vec::new();
+    let mut data: Option<String> = None;
     for line in text.lines() {
         if line.starts_with(':') {
             continue;
@@ -93,14 +93,17 @@ fn parse_frame(raw: &[u8]) -> Result<SseFrame> {
         let value = value.strip_prefix(' ').unwrap_or(value);
         match field {
             "event" => event = Some(value.to_string()),
-            "data" => data_lines.push(value),
+            "data" => match &mut data {
+                Some(data) => {
+                    data.push('\n');
+                    data.push_str(value);
+                }
+                None => data = Some(value.to_string()),
+            },
             _ => {}
         }
     }
-    Ok(SseFrame {
-        event,
-        data: (!data_lines.is_empty()).then(|| data_lines.join("\n")),
-    })
+    Ok(SseFrame { event, data })
 }
 
 fn find_delimiter(buf: &[u8], mut from: usize) -> Option<(usize, usize)> {

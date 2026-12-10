@@ -686,7 +686,7 @@ pub(crate) fn remove_session_and_clear_if_matches(
 }
 
 fn read_session_header(path: &Path) -> Result<SessionHeader> {
-    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let file = crate::session::open_session_file(path)?;
     let mut reader = std::io::BufReader::new(file);
     let line = crate::session::read_session_header_line(&mut reader, path)?;
     crate::session::parse_session_header(line.trim_end())

@@ -95,7 +95,7 @@ fn ready_first_then_close_terminates_with_pure_json_stdout() {
     writeln!(stdin, r#"{{"type":"bogus","seq":7}}"#).unwrap();
     writeln!(stdin, r#"{{"type":"close","seq":8}}"#).unwrap();
     let events = drain_json(&mut child);
-    wait_within(&mut child, Duration::from_secs(20));
+    assert!(wait_within(&mut child, Duration::from_secs(20)).success());
     assert_eq!(events[0]["event"], "ready", "{events:?}");
     assert_eq!(events[0]["data"]["input"], "ndjson");
     assert_eq!(events[0]["data"]["provider"], "local");
@@ -562,7 +562,7 @@ fn eof_terminates() {
     let mut child = spawn(&root, &[]);
     drop(child.stdin.take());
     let events = drain_json(&mut child);
-    wait_within(&mut child, Duration::from_secs(20));
+    assert!(wait_within(&mut child, Duration::from_secs(20)).success());
     assert_eq!(events[0]["event"], "ready");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -579,7 +579,7 @@ fn oversized_frame_is_refused_within_bound_and_closes() {
     let _ = stdin.write_all(big.as_bytes()); // may EPIPE once dext closes
     drop(stdin);
     let events = drain_json(&mut child);
-    wait_within(&mut child, Duration::from_secs(20));
+    assert!(wait_within(&mut child, Duration::from_secs(20)).success());
     let ack = events
         .iter()
         .find(|e| e["event"] == "input_ack")

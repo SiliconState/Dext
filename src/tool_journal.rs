@@ -181,7 +181,11 @@ pub(crate) fn compact(root: &Path, session_id: &str) -> Result<()> {
     let Some(mut journal) = load_path(&path, session_id)? else {
         return Ok(());
     };
+    let len = journal.entries.len();
     compact_entries(&mut journal.entries);
+    if journal.entries.len() == len {
+        return Ok(());
+    }
     write_path(&path, &journal)
 }
 

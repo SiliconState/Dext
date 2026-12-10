@@ -1,16 +1,19 @@
 use crate::session::{
-    canonicalize_mutation_parent_path, canonicalize_mutation_path, replace_file_atomically,
+    canonicalize_mutation_parent_path, canonicalize_mutation_path,
+    read_regular_file_bytes_with_limit, replace_file_atomically,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+const MUTATION_MAX_BYTES: usize = 16 * 1024 * 1024;
 const PREVIEW_DIFF_CAP: usize = 4096;
 const PREVIEW_DIFF_LINE_BUDGET: usize = 1_024;
 const PREVIEW_TRUNCATION_MARKER: &str = "... (preview truncated)";
 const MATCH_DISPLAY_LIMIT: usize = 8;
+const MATCH_LINE_MAX_BYTES: usize = 192;
 static TEMP_ORDINAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +32,8 @@ struct FileFingerprint {
     device: u64,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(unix)]
+    changed: (i64, i64),
 }
 
 #[derive(Debug, Clone)]
@@ -137,8 +142,11 @@ pub(crate) fn prepare_write_file(
     path_str: &str,
     content: &str,
 ) -> Result<PreparedMutation, String> {
+    check_mutation_size(content.len())?;
     let path = canonicalize_mutation_path(root, path_str)?;
     let (expected, before) = capture_expected(&path)?;
+    std::str::from_utf8(&before)
+        .map_err(|error| format!("failed to read {} as UTF-8: {error}", path.display()))?;
     Ok(PreparedMutation {
         requested_path: path_str.to_string(),
         path,
@@ -146,6 +154,40 @@ pub(crate) fn prepare_write_file(
         before,
         after: content.as_bytes().to_vec(),
     })
+}
+
+fn explain_old_string_not_found(path: &Path, content: &str, old: &str) -> String {
+    let base = format!("old_string not found in {}", path.display());
+    if (content.contains("\r\n") || old.contains("\r\n"))
+        && content
+            .replace("\r\n", "\n")
+            .contains(&old.replace("\r\n", "\n"))
+    {
+        return format!("{base} (line-ending mismatch: match found after normalizing CRLF to LF)");
+    }
+    let first_nonempty = old
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if first_nonempty.len() >= 4 {
+        let mut near = Vec::new();
+        for (idx, line) in content.lines().enumerate() {
+            if line.trim().contains(first_nonempty) {
+                near.push(format!("L{}: {}", idx + 1, line.trim()));
+                if near.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        if !near.is_empty() {
+            return format!(
+                "{base} (possible whitespace/indentation mismatch; similar line(s): {})",
+                near.join(" | ")
+            );
+        }
+    }
+    base
 }
 
 pub(crate) fn prepare_edit_file(
@@ -163,11 +205,12 @@ pub(crate) fn prepare_edit_file(
         .map_err(|error| format!("failed to read {} as UTF-8: {error}", path.display()))?;
     let count = content.matches(old).count();
     if count == 0 {
-        return Err(format!("old_string not found in {}", path.display()));
+        return Err(explain_old_string_not_found(&path, content, old));
     }
     if count > 1 {
         return Err(render_match_locations(&path, root, content, old, count));
     }
+    check_replacement_size(content.len(), old, new, 1)?;
     let after = content.replacen(old, new, 1).into_bytes();
     Ok(PreparedMutation {
         requested_path: path_str.to_string(),
@@ -183,6 +226,9 @@ pub(crate) fn prepare_multi_edit(
     path_str: &str,
     edits: &[MultiEdit],
 ) -> Result<PreparedMutation, String> {
+    if edits.is_empty() {
+        return Err("multi_edit requires at least one edit".to_string());
+    }
     let path = canonicalize_mutation_path(root, path_str)?;
     let (expected, before) = capture_expected(&path)?;
     if matches!(expected, ExpectedFile::Missing) {
@@ -192,15 +238,26 @@ pub(crate) fn prepare_multi_edit(
         .map_err(|error| format!("failed to read {} as UTF-8: {error}", path.display()))?;
     let mut content = before_text.to_string();
     for (index, edit) in edits.iter().enumerate() {
+        if edit.old_string.is_empty() {
+            return Err(format!("edit[{index}]: old_string must not be empty"));
+        }
         if edit.replace_all {
-            if !content.contains(&edit.old_string) {
-                return Err(format!("edit[{index}]: old_string not found"));
+            let count = content.matches(&edit.old_string).count();
+            if count == 0 {
+                return Err(format!(
+                    "edit[{index}]: {}",
+                    explain_old_string_not_found(&path, &content, &edit.old_string)
+                ));
             }
+            check_replacement_size(content.len(), &edit.old_string, &edit.new_string, count)?;
             content = content.replace(&edit.old_string, &edit.new_string);
         } else {
             let count = content.matches(&edit.old_string).count();
             if count == 0 {
-                return Err(format!("edit[{index}]: old_string not found"));
+                return Err(format!(
+                    "edit[{index}]: {}",
+                    explain_old_string_not_found(&path, &content, &edit.old_string)
+                ));
             }
             if count > 1 {
                 return Err(format!(
@@ -208,6 +265,7 @@ pub(crate) fn prepare_multi_edit(
                     render_match_locations(&path, root, &content, &edit.old_string, count)
                 ));
             }
+            check_replacement_size(content.len(), &edit.old_string, &edit.new_string, 1)?;
             content = content.replacen(&edit.old_string, &edit.new_string, 1);
         }
     }
@@ -232,13 +290,18 @@ fn apply_prepared_mutation_with_hook(
     prepared: &PreparedMutation,
     before_replace: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
+    check_mutation_size(prepared.after.len())?;
     let parent = prepared
         .path
         .parent()
         .ok_or_else(|| format!("mutation path has no parent: {}", prepared.path.display()))?;
     validate_destination(root, prepared)?;
-    ensure_parent_directories(root, prepared, parent)?;
-    validate_destination(root, prepared)?;
+    if !prepared.is_new_file() && prepared.before == prepared.after {
+        return Ok(());
+    }
+    if ensure_parent_directories(root, prepared, parent)? {
+        validate_destination(root, prepared)?;
+    }
 
     let temp = create_temp_file(parent, &prepared.path, &prepared.expected)?;
     let write_result = (|| -> Result<(), String> {
@@ -278,6 +341,21 @@ pub(crate) fn fail_prepared_mutation_before_replace(
     })
 }
 
+fn check_mutation_size(len: usize) -> Result<(), String> {
+    if len > MUTATION_MAX_BYTES {
+        return Err(format!(
+            "mutation content exceeds the {MUTATION_MAX_BYTES} byte limit"
+        ));
+    }
+    Ok(())
+}
+
+fn check_replacement_size(len: usize, old: &str, new: &str, count: usize) -> Result<(), String> {
+    check_mutation_size(
+        len.saturating_add(new.len().saturating_sub(old.len()).saturating_mul(count)),
+    )
+}
+
 fn capture_expected(path: &Path) -> Result<(ExpectedFile, Vec<u8>), String> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -299,20 +377,18 @@ fn capture_expected(path: &Path) -> Result<(ExpectedFile, Vec<u8>), String> {
         ));
     }
 
-    let mut file = std::fs::File::open(path)
-        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-    let file_metadata = file
-        .metadata()
-        .map_err(|error| format!("failed to inspect open file {}: {error}", path.display()))?;
-    let expected_fingerprint = fingerprint(&file_metadata, &bytes);
+    let (bytes, file_metadata) =
+        read_regular_file_bytes_with_limit(path, MUTATION_MAX_BYTES, None, "mutation target")
+            .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+    let sha256 = Sha256::digest(&bytes).into();
+    let expected_fingerprint = fingerprint(&file_metadata, sha256);
     let current = std::fs::symlink_metadata(path)
         .map_err(|error| format!("file changed while preparing {}: {error}", path.display()))?;
     if current.file_type().is_symlink()
         || !current.is_file()
-        || fingerprint(&current, &bytes) != expected_fingerprint
+        || bytes.len() as u64 != file_metadata.len()
+        || fingerprint(&metadata, sha256) != expected_fingerprint
+        || fingerprint(&current, sha256) != expected_fingerprint
     {
         return Err(format!(
             "file changed while preparing {}; re-read and retry",
@@ -326,7 +402,7 @@ fn ensure_parent_directories(
     root: &Path,
     prepared: &PreparedMutation,
     parent: &Path,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut missing = Vec::new();
     let mut cursor = parent;
     loop {
@@ -386,6 +462,7 @@ fn ensure_parent_directories(
         }
     }
 
+    let changed = !missing.is_empty();
     let mut current = cursor.to_path_buf();
     for name in missing.into_iter().rev() {
         current.push(name);
@@ -434,7 +511,7 @@ fn ensure_parent_directories(
             ));
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn validate_destination(root: &Path, prepared: &PreparedMutation) -> Result<(), String> {
@@ -468,13 +545,10 @@ fn stale_error(prepared: &PreparedMutation, reason: &str) -> String {
     )
 }
 
-fn fingerprint(metadata: &std::fs::Metadata, bytes: &[u8]) -> FileFingerprint {
+fn fingerprint(metadata: &std::fs::Metadata, sha256: [u8; 32]) -> FileFingerprint {
     #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let digest = Sha256::digest(bytes);
-    let mut sha256 = [0u8; 32];
-    sha256.copy_from_slice(&digest);
     FileFingerprint {
         len: metadata.len(),
         modified_ns: metadata
@@ -491,6 +565,8 @@ fn fingerprint(metadata: &std::fs::Metadata, bytes: &[u8]) -> FileFingerprint {
         device: metadata.dev(),
         #[cfg(unix)]
         inode: metadata.ino(),
+        #[cfg(unix)]
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
     }
 }
 
@@ -593,9 +669,15 @@ fn render_match_locations(
         let text = content[byte_index..]
             .split_once('\n')
             .map_or(&content[byte_index..], |(line, _)| line);
+        let mut end = text.len().min(MATCH_LINE_MAX_BYTES);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let suffix = if end < text.len() { "…" } else { "" };
         output.push_str(&format!(
-            "match {}: {display}:{line}:{column}\n> {line}\t{text}\n",
-            index + 1
+            "match {}: {display}:{line}:{column}\n> {line}\t{}{suffix}\n",
+            index + 1,
+            &text[..end]
         ));
     }
     output
@@ -638,37 +720,56 @@ struct SimpleDiff {
 }
 
 fn compute_simple_diff(before: &str, after: &str) -> SimpleDiff {
-    let before_lines = before.lines().collect::<Vec<_>>();
-    let after_lines = after.lines().collect::<Vec<_>>();
+    let before_lines = before.split_inclusive('\n');
+    let after_lines = after.split_inclusive('\n');
     let common_prefix = before_lines
-        .iter()
-        .zip(&after_lines)
+        .clone()
+        .zip(after_lines.clone())
         .take_while(|(before, after)| before == after)
         .count();
-    let max_suffix = before_lines
-        .len()
-        .min(after_lines.len())
-        .saturating_sub(common_prefix);
+    let before_count = before_lines.clone().count();
+    let after_count = after_lines.clone().count();
+    let max_suffix = before_count.min(after_count).saturating_sub(common_prefix);
     let common_suffix = before_lines
-        .iter()
+        .clone()
         .rev()
-        .zip(after_lines.iter().rev())
+        .zip(after_lines.clone().rev())
         .take(max_suffix)
         .take_while(|(before, after)| before == after)
         .count();
-    let before_end = before_lines.len().saturating_sub(common_suffix);
-    let after_end = after_lines.len().saturating_sub(common_suffix);
-    let before_changed = &before_lines[common_prefix..before_end];
-    let after_changed = &after_lines[common_prefix..after_end];
-    if before_changed.len().saturating_add(after_changed.len()) > PREVIEW_DIFF_LINE_BUDGET {
+    let removed = before_count - common_prefix - common_suffix;
+    let added = after_count - common_prefix - common_suffix;
+    let mut before_lines = before_lines;
+    let prefix = common_prefix
+        .checked_sub(1)
+        .and_then(|n| before_lines.nth(n));
+    let before_changed = before_lines.clone().take(removed);
+    let after_changed = after_lines.skip(common_prefix).take(added);
+    let suffix = (common_suffix != 0)
+        .then(|| before_lines.nth(removed))
+        .flatten();
+    let missing_newline_from = if !after.is_empty()
+        && !after.ends_with('\n')
+        && (before.is_empty() || before.ends_with('\n'))
+    {
+        Some("new content")
+    } else if !before.is_empty()
+        && !before.ends_with('\n')
+        && (after.is_empty() || after.ends_with('\n'))
+    {
+        Some("old content")
+    } else {
+        None
+    };
+    if removed + added > PREVIEW_DIFF_LINE_BUDGET {
         let mut diff = SimpleDiff {
             text: String::new(),
-            added: after_changed.len(),
-            removed: before_changed.len(),
+            added,
+            removed,
             truncated: false,
         };
-        if common_prefix > 0 {
-            push_preview_diff_line(&mut diff, ' ', before_lines[common_prefix - 1]);
+        if let Some(line) = prefix {
+            push_preview_diff_line(&mut diff, ' ', line);
         }
         for line in before_changed {
             push_preview_diff_line(&mut diff, '-', line);
@@ -676,19 +777,21 @@ fn compute_simple_diff(before: &str, after: &str) -> SimpleDiff {
         for line in after_changed {
             push_preview_diff_line(&mut diff, '+', line);
         }
-        if common_suffix > 0 {
-            push_preview_diff_line(&mut diff, ' ', before_lines[before_end]);
+        if let Some(line) = suffix {
+            push_preview_diff_line(&mut diff, ' ', line);
         }
+        push_missing_newline(&mut diff, missing_newline_from);
         finish_preview_diff(&mut diff);
         return diff;
     }
-
-    let mut operations = myers_diff(before_changed, after_changed);
-    if common_prefix > 0 {
-        operations.insert(0, DiffLine::Context(before_lines[common_prefix - 1]));
+    let before_changed: Vec<_> = before_changed.collect();
+    let after_changed: Vec<_> = after_changed.collect();
+    let mut operations = myers_diff(&before_changed, &after_changed);
+    if let Some(line) = prefix {
+        operations.insert(0, DiffLine::Context(line));
     }
-    if common_suffix > 0 {
-        operations.push(DiffLine::Context(before_lines[before_end]));
+    if let Some(line) = suffix {
+        operations.push(DiffLine::Context(line));
     }
 
     let mut diff = SimpleDiff {
@@ -720,53 +823,29 @@ fn compute_simple_diff(before: &str, after: &str) -> SimpleDiff {
         }
     }
 
-    let missing_newline_from = if !after.is_empty()
-        && !after.ends_with('\n')
-        && (before.is_empty() || before.ends_with('\n'))
-    {
-        Some("new content")
-    } else if !before.is_empty()
-        && !before.ends_with('\n')
-        && (after.is_empty() || after.ends_with('\n'))
-    {
-        Some("old content")
-    } else {
-        None
-    };
-    if diff.added == 0 && diff.removed == 0 && before != after {
-        let before_line = before.lines().last().unwrap_or_default();
-        let after_line = after.lines().last().unwrap_or_default();
-        push_preview_diff_line(&mut diff, '-', before_line);
-        push_preview_diff_line(&mut diff, '+', after_line);
-        let missing_from = missing_newline_from.unwrap_or_else(|| {
-            if before.ends_with('\n') {
-                "new content"
-            } else {
-                "old content"
-            }
-        });
-        push_preview_diff_line(
-            &mut diff,
-            '\\',
-            &format!(" No newline at end of {missing_from}"),
-        );
-        diff.added = 1;
-        diff.removed = 1;
-    } else if let Some(missing_from) = missing_newline_from {
-        push_preview_diff_line(
-            &mut diff,
-            '\\',
-            &format!(" No newline at end of {missing_from}"),
-        );
-    }
+    push_missing_newline(&mut diff, missing_newline_from);
     finish_preview_diff(&mut diff);
     diff
 }
 
+fn push_missing_newline(diff: &mut SimpleDiff, missing: Option<&str>) {
+    if let Some(source) = missing {
+        push_preview_diff_line(diff, '\\', &format!(" No newline at end of {source}"));
+    }
+}
+
 fn push_preview_diff_line(diff: &mut SimpleDiff, prefix: char, line: &str) {
+    let (line, ending) = if let Some(text) = line.strip_suffix("\r\n") {
+        (text, " ␍")
+    } else if let Some(text) = line.strip_suffix('\r') {
+        (text, " ␍ (no LF)")
+    } else {
+        (line.strip_suffix('\n').unwrap_or(line), "")
+    };
     let needed = prefix
         .len_utf8()
         .saturating_add(line.len())
+        .saturating_add(ending.len())
         .saturating_add(1);
     let reserved_cap = PREVIEW_DIFF_CAP.saturating_sub(PREVIEW_TRUNCATION_MARKER.len() + 1);
     if !diff.truncated && diff.text.len().saturating_add(needed) > PREVIEW_DIFF_CAP {
@@ -784,6 +863,7 @@ fn push_preview_diff_line(diff: &mut SimpleDiff, prefix: char, line: &str) {
     }
     diff.text.push(prefix);
     diff.text.push_str(line);
+    diff.text.push_str(ending);
     diff.text.push('\n');
 }
 
@@ -915,4 +995,87 @@ pub(crate) fn preview_write_file(
     content: &str,
 ) -> Result<MutationPreview, String> {
     Ok(prepare_write_file(root, path, content)?.preview())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_counts_line_ending_changes_and_bounds_ambiguous_match_samples() {
+        let diff = compute_simple_diff("first\r\nsecond\n", "first\nsecond\n");
+        assert_eq!((diff.added, diff.removed), (1, 1));
+        assert!(diff.text.contains("-first ␍\n+first\n"), "{}", diff.text);
+        assert!(!diff.text.contains("No newline"), "{}", diff.text);
+        let source = "é".repeat(16_384);
+        let output =
+            render_match_locations(Path::new("test"), Path::new("."), &source, "é", 16_384);
+        assert!(
+            output.len() < 2048,
+            "sample output had {} bytes",
+            output.len()
+        );
+        assert!(output.contains('…'));
+    }
+
+    #[test]
+    fn oversized_and_non_text_mutations_fail_before_preview() -> std::io::Result<()> {
+        let temp = crate::sandbox::PrivateScratch::create().map_err(std::io::Error::other)?;
+        let root = temp.path.canonicalize()?;
+        let target = root.join("target");
+        std::fs::File::create(&target)?.set_len(MUTATION_MAX_BYTES as u64 + 1)?;
+        let error = prepare_write_file(&root, "target", "replacement").unwrap_err();
+        assert!(error.contains("byte limit"), "{error}");
+        std::fs::write(&target, [0xff])?;
+        let error = prepare_write_file(&root, "target", "replacement").unwrap_err();
+        assert!(error.contains("UTF-8"), "{error}");
+        std::fs::write(&target, "a".repeat(8192))?;
+        let error = prepare_multi_edit(
+            &root,
+            "target",
+            &[MultiEdit {
+                old_string: "a".into(),
+                new_string: "b".repeat(4096),
+                replace_all: true,
+            }],
+        )
+        .unwrap_err();
+        assert!(error.contains("byte limit"), "{error}");
+        assert_eq!(std::fs::metadata(&target)?.len(), 8192);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_edit_rejects_empty_and_edit_reports_mismatch_hints() -> std::io::Result<()> {
+        let temp = crate::sandbox::PrivateScratch::create().map_err(std::io::Error::other)?;
+        let root = temp.path.canonicalize()?;
+        let target = root.join("sample.rs");
+        std::fs::write(&target, "fn alpha() {\r\n    let x = 1;\r\n}\r\n")?;
+
+        let err = prepare_multi_edit(&root, "sample.rs", &[]).unwrap_err();
+        assert!(err.contains("at least one edit"), "{err}");
+
+        let err = prepare_multi_edit(
+            &root,
+            "sample.rs",
+            &[MultiEdit {
+                old_string: String::new(),
+                new_string: "X".into(),
+                replace_all: true,
+            }],
+        )
+        .unwrap_err();
+        assert!(err.contains("must not be empty"), "{err}");
+
+        let crlf_err =
+            prepare_edit_file(&root, "sample.rs", "fn alpha() {\n    let x = 1;\n}", "x")
+                .unwrap_err();
+        assert!(crlf_err.contains("old_string not found"), "{crlf_err}");
+        assert!(crlf_err.contains("line-ending mismatch"), "{crlf_err}");
+
+        let indent_err =
+            prepare_edit_file(&root, "sample.rs", "  let x = 1;\r\n  bad", "x").unwrap_err();
+        assert!(indent_err.contains("L2"), "{indent_err}");
+        Ok(())
+    }
 }

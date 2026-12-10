@@ -1,9 +1,12 @@
+mod agy_acp;
+mod agy_turn;
 mod claude_subscription;
 mod compaction;
 mod crash;
 mod diagram;
 mod events;
 mod git_checkpoints;
+mod git_filter_cache;
 mod image;
 mod list_render;
 mod mutation_preview;
@@ -14,6 +17,7 @@ mod privacy;
 mod process_tree;
 mod provider;
 mod read_symbol;
+mod reasoning_summary;
 mod sandbox;
 mod seats;
 mod secret_redactor;
@@ -69,11 +73,10 @@ use session::session_sudo_dir;
 use session::{
     SessionLockOperationGuard, SessionStateLock, append_log_event, atomic_write_bytes,
     atomic_write_secret, canonicalize_read_tool_path, dext_state_dir, expand_user_path,
-    is_valid_session_id, latest_session_path, list_session_records_for_root,
-    named_session_path_for_root, named_sessions_dir_for_root, new_session_id, parse_session_header,
-    project_key, project_latest_session_path, project_scope_root, project_state_dir,
-    read_session_header_line, release_registered_locks,
-    remove_stale_session_state_lock_under_guard, render_limited_csv, restore_terminal_if_tui,
+    is_valid_session_id, latest_session_path, named_session_path_for_root,
+    named_sessions_dir_for_root, new_session_id, parse_session_header, project_key,
+    project_latest_session_path, project_scope_root, project_state_dir, read_session_header_line,
+    release_registered_locks, remove_stale_session_state_lock_under_guard, render_limited_csv,
     session_artifacts_dir, session_latest_log_path, session_latest_session_path,
     session_state_lock_is_live, session_state_lock_path, session_todo_path, unix_timestamp_secs,
 };
@@ -116,7 +119,6 @@ pub(crate) const PROMPT_CONTEXT_FILE_MAX_BYTES: usize = 1024 * 1024;
 pub(crate) const TODO_STATE_MAX_BYTES: usize = 256 * 1024;
 const PROCESS_STREAM_CAPTURE_CAP: usize = 6_000;
 const PROCESS_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
-const LIVE_OUTPUT_EVENT_QUEUE_CAP: usize = 256;
 const CARGO_DIAGNOSTIC_SUMMARY_LIMIT: usize = 20;
 const LSP_DIAGNOSTIC_FILE_LIMIT: usize = 64;
 const LSP_DIAGNOSTIC_DIRECTORY_LIMIT: usize = 1_024;
@@ -389,6 +391,7 @@ fn stream_recovery_reason(
                 (contract, stop_reason),
                 (RequestContract::AnthropicMessages, Some("max_tokens"))
                     | (RequestContract::OpenAiChatCompletions, Some("length"))
+                    | (RequestContract::AcpStdio, Some("max_tokens"))
             ) {
                 Some("output_token_limit".to_string())
             } else {
@@ -555,14 +558,15 @@ async fn read_stream_next_chunk(
          ),
     interrupt: &AtomicBool,
     interrupted_msg: &str,
+    ticker: &mut tokio::time::Interval,
 ) -> Result<Option<bytes::Bytes>> {
     use futures_util::StreamExt;
-    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(25));
     loop {
         if interrupt.load(Ordering::SeqCst) {
             anyhow::bail!("{interrupted_msg}");
         }
         tokio::select! {
+            biased;
             chunk = stream.next() => {
                 return match chunk {
                     Some(Ok(chunk)) => Ok(Some(chunk)),
@@ -1188,17 +1192,28 @@ fn error_result_content(block: &Block) -> Option<&str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileSignature {
     len: u64,
-    modified_ns: Option<u128>,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
 }
 
 fn file_signature_from_metadata(metadata: &std::fs::Metadata) -> FileSignature {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt as _;
     FileSignature {
         len: metadata.len(),
-        modified_ns: metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos()),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        identity: (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ),
+        #[cfg(not(unix))]
+        created: metadata.created().ok(),
     }
 }
 
@@ -1211,10 +1226,19 @@ struct CachedReadFile {
 
 #[derive(Debug, Default)]
 struct ReadFileCache {
+    accounted_bytes: usize,
     files: HashMap<PathBuf, CachedReadFile>,
 }
 
 impl ReadFileCache {
+    const MAX_FILES: usize = 64;
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+
+    fn clear(&mut self) {
+        self.files.clear();
+        self.accounted_bytes = 0;
+    }
+
     fn get_window(
         &self,
         path: &Path,
@@ -1260,6 +1284,24 @@ impl ReadFileCache {
         lines: Vec<(usize, String)>,
         eof_at: Option<usize>,
     ) {
+        if signature.modified.is_none() {
+            return;
+        }
+        // Charge conservatively for per-line and map allocation overhead as well as text.
+        let cost = lines
+            .iter()
+            .fold(path.as_os_str().len() + 128, |cost, (_, line)| {
+                cost.saturating_add(line.capacity()).saturating_add(64)
+            });
+        if cost > Self::MAX_BYTES {
+            return;
+        }
+        if self.accounted_bytes.saturating_add(cost) > Self::MAX_BYTES
+            || (self.files.len() >= Self::MAX_FILES && !self.files.contains_key(&path))
+        {
+            self.clear();
+        }
+        self.accounted_bytes += cost;
         let cached = self.files.entry(path).or_default();
         if cached.signature != Some(signature) {
             *cached = CachedReadFile {
@@ -1681,6 +1723,9 @@ fn route_interactive_input_line(
         *pending_secret_send = None;
         return InteractiveInputRoute::Dropped;
     }
+    if is_login_cancel_command(&trimmed) && !agent_busy.load(Ordering::SeqCst) {
+        provider::interrupt_active_oauth_login();
+    }
     if agent_busy.load(Ordering::SeqCst) {
         *pending_secret_send = None;
         if is_active_runtime_control_command(&trimmed) {
@@ -1767,7 +1812,7 @@ struct NdjsonChannels {
     runtime_control_tx: tokio::sync::mpsc::UnboundedSender<String>,
     steering_tx: tokio::sync::mpsc::UnboundedSender<String>,
     permission_tx: std::sync::mpsc::SyncSender<PermissionReply>,
-    ui_tx: std::sync::mpsc::SyncSender<UiReply>,
+    ui_tx: tokio::sync::mpsc::Sender<UiReply>,
     ui_capabilities: Arc<std::sync::RwLock<UiCapabilities>>,
     pending_ui: Arc<PendingUiRequest>,
     busy: Arc<AtomicBool>,
@@ -2320,35 +2365,47 @@ impl EventSink for JsonSink {
         choice
     }
 
-    fn request_ui(&mut self, pack: &str, request: &pack_runtime::RuntimeUiRequest) -> UiResponse {
-        if self.mode != OutputMode::StreamJson {
-            return UiResponse::error("unsupported", "pack UI requires the NDJSON host protocol");
-        }
-        let Some(bridge) = self.ui.as_mut() else {
-            return UiResponse::error("unsupported", "pack UI requires the NDJSON host protocol");
-        };
-        if !bridge.supports(&request.method) {
-            return UiResponse::error(
-                "unsupported",
-                format!("host did not advertise UI method '{}'", request.method),
-            );
-        }
-        bridge.next_id += 1;
-        let id = format!("ui-{}-{}", std::process::id(), bridge.next_id);
-        if let Err(message) = bridge.begin(&id) {
-            return UiResponse::error("unavailable", message);
-        }
-        Self::emit_json_line(&json!({
-            "event": "ui.request",
-            "data": {
-                "id": id,
-                "pack": pack,
-                "request_id": request.id,
-                "method": request.method,
-                "params": request.params,
+    fn request_ui<'a>(
+        &'a mut self,
+        pack: &'a str,
+        request: &'a pack_runtime::RuntimeUiRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UiResponse> + Send + 'a>> {
+        Box::pin(async move {
+            if self.mode != OutputMode::StreamJson {
+                return UiResponse::error(
+                    "unsupported",
+                    "pack UI requires the NDJSON host protocol",
+                );
             }
-        }));
-        bridge.wait(&id)
+            let Some(bridge) = self.ui.as_mut() else {
+                return UiResponse::error(
+                    "unsupported",
+                    "pack UI requires the NDJSON host protocol",
+                );
+            };
+            if !bridge.supports(&request.method) {
+                return UiResponse::error(
+                    "unsupported",
+                    format!("host did not advertise UI method '{}'", request.method),
+                );
+            }
+            bridge.next_id += 1;
+            let id = format!("ui-{}-{}", std::process::id(), bridge.next_id);
+            if let Err(message) = bridge.begin(&id) {
+                return UiResponse::error("unavailable", message);
+            }
+            Self::emit_json_line(&json!({
+                "event": "ui.request",
+                "data": {
+                    "id": id,
+                    "pack": pack,
+                    "request_id": request.id,
+                    "method": request.method,
+                    "params": request.params,
+                }
+            }));
+            bridge.wait(&id).await
+        })
     }
 
     fn ui_methods(&self) -> Vec<String> {
@@ -2387,6 +2444,9 @@ impl EventSink for JsonSink {
         {
             Self::emit_json_line(&value);
         }
+        if self.permissions.is_some() {
+            return Box::pin(std::future::ready(LocalAuthSecret::Unavailable));
+        }
         self.inner.request_local_auth_secret_async(tool, message)
     }
 
@@ -2398,6 +2458,9 @@ impl EventSink for JsonSink {
             })
         {
             Self::emit_json_line(&value);
+        }
+        if self.permissions.is_some() {
+            return LocalAuthSecret::Unavailable;
         }
         self.inner.request_local_auth_secret(tool, message)
     }
@@ -2818,12 +2881,29 @@ fn image_reference_is_active(
     message_index >= current_turn_start && disclosure_target == Some(current_target)
 }
 
-/// The conversation cache marker covers only eligible blocks before live pixels.
+#[cfg(test)]
 fn anthropic_wire_messages(
     messages: &[Message],
     cache_enabled: bool,
     current_target: &str,
     interrupt: Option<&AtomicBool>,
+) -> Result<Vec<Value>> {
+    anthropic_wire_messages_cached(
+        messages,
+        cache_enabled,
+        current_target,
+        interrupt,
+        &Mutex::default(),
+    )
+}
+
+/// The conversation cache marker covers only eligible blocks before live pixels.
+fn anthropic_wire_messages_cached(
+    messages: &[Message],
+    cache_enabled: bool,
+    current_target: &str,
+    interrupt: Option<&AtomicBool>,
+    image_cache: &Mutex<image::TurnImageCache>,
 ) -> Result<Vec<Value>> {
     let current_turn_start = messages
         .iter()
@@ -2852,7 +2932,12 @@ fn anthropic_wire_messages(
                 message_index,
                 current_turn_start,
             ) {
-                match active_image_wire(&reference, interrupt, &mut image_budget) {
+                match active_image_wire_cached(
+                    &reference,
+                    interrupt,
+                    &mut image_budget,
+                    image_cache,
+                ) {
                     Ok((media_type, data)) => json!({
                         "type": "image",
                         "source": {"type": "base64", "media_type": media_type, "data": data}
@@ -3052,16 +3137,26 @@ fn image_placeholder(reference: &image::ImageReference, detail: &str) -> String 
     )
 }
 
+#[cfg(test)]
 fn active_image_wire(
     reference: &image::ImageReference,
     interrupt: Option<&AtomicBool>,
     budget: &mut image::ImageBudget,
 ) -> std::result::Result<(String, String), String> {
+    active_image_wire_cached(reference, interrupt, budget, &Mutex::default())
+}
+
+fn active_image_wire_cached(
+    reference: &image::ImageReference,
+    interrupt: Option<&AtomicBool>,
+    budget: &mut image::ImageBudget,
+    cache: &Mutex<image::TurnImageCache>,
+) -> std::result::Result<(String, String), String> {
     budget.check_available()?;
-    let prepared = image::prepare_if_unchanged(reference, interrupt)?;
-    budget.admit(prepared.bytes.len())?;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(prepared.bytes);
-    Ok((prepared.reference.media_type, encoded))
+    let bytes = image::TurnImageCache::approved_bytes(cache, reference, interrupt)?;
+    budget.admit(bytes.len())?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes.as_ref());
+    Ok((reference.media_type.clone(), encoded))
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -3637,142 +3732,10 @@ pub(crate) struct OaiFunctionDef {
 }
 
 pub(crate) fn normalize_reasoning_summary_text(text: &str) -> String {
-    let mut normalized = String::with_capacity(text.len());
-    let mut remaining = text;
-    while let Some(start) = remaining.find("<!--") {
-        normalized.push_str(&remaining[..start]);
-        let comment = &remaining[start + "<!--".len()..];
-        let paragraph_separator = normalized
-            .chars()
-            .rev()
-            .take_while(|ch| ch.is_whitespace())
-            .filter(|ch| *ch == '\n')
-            .count()
-            >= 2;
-        let in_markdown_code = markdown_code_span_open(&normalized);
-        let Some(end) = comment.find("-->") else {
-            let heading_separator = ends_with_reasoning_heading(&normalized);
-            if !in_markdown_code
-                && (paragraph_separator || heading_separator)
-                && comment.trim().is_empty()
-            {
-                normalized.truncate(normalized.trim_end().len());
-            } else {
-                normalized.push_str(&remaining[start..]);
-            }
-            return separate_adjacent_reasoning_headings(&normalized);
-        };
-        let after = &comment[end + "-->".len()..];
-        let empty_heading_separator = !in_markdown_code
-            && comment[..end].trim().is_empty()
-            && ends_with_reasoning_heading(&normalized)
-            && (after.trim().is_empty() || after.trim_start().starts_with("**"));
-        if !in_markdown_code
-            && (paragraph_separator || empty_heading_separator)
-            && comment[..end].trim().is_empty()
-        {
-            normalized.truncate(normalized.trim_end().len());
-            if after.trim().is_empty() {
-                return separate_adjacent_reasoning_headings(&normalized);
-            }
-            normalized.push_str("\n\n");
-            remaining = if empty_heading_separator {
-                after.trim_start()
-            } else {
-                after
-            };
-            continue;
-        } else {
-            normalized.push_str("<!--");
-            normalized.push_str(&comment[..end]);
-            normalized.push_str("-->");
-        }
-        remaining = after;
-    }
-    normalized.push_str(remaining);
-    separate_adjacent_reasoning_headings(&normalized)
-}
-
-fn ends_with_reasoning_heading(text: &str) -> bool {
-    let line = text
-        .trim_end()
-        .rsplit('\n')
-        .next()
-        .unwrap_or_default()
-        .trim();
-    line.len() > 4
-        && line.starts_with("**")
-        && line.ends_with("**")
-        && !line[2..line.len() - 2].contains("**")
-}
-
-fn advance_markdown_code_delimiter(delimiter: &mut Option<usize>, text: &str) {
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'`' {
-            index += 1;
-            continue;
-        }
-        let start = index;
-        while index < bytes.len() && bytes[index] == b'`' {
-            index += 1;
-        }
-        let run = index - start;
-        match *delimiter {
-            None => *delimiter = Some(run),
-            Some(open) if open == run => *delimiter = None,
-            Some(_) => {}
-        }
-    }
-}
-
-fn markdown_code_span_open(text: &str) -> bool {
-    let mut delimiter = None;
-    advance_markdown_code_delimiter(&mut delimiter, text);
-    delimiter.is_some()
-}
-
-fn separate_adjacent_reasoning_headings(text: &str) -> String {
-    let mut separated = String::with_capacity(text.len());
-    let mut remaining = text;
-    let mut in_bold = false;
-    let mut bold_started_as_heading = false;
-    let mut code_delimiter = None;
-    while let Some(marker) = remaining.find("**") {
-        let before_marker = &remaining[..marker];
-        separated.push_str(before_marker);
-        advance_markdown_code_delimiter(&mut code_delimiter, before_marker);
-        if code_delimiter.is_none() && !in_bold {
-            bold_started_as_heading = separated
-                .rsplit('\n')
-                .next()
-                .is_none_or(|line| line.trim().is_empty());
-        }
-        separated.push_str("**");
-        remaining = &remaining[marker + 2..];
-        if code_delimiter.is_some() {
-            continue;
-        }
-        in_bold = !in_bold;
-        if !in_bold && bold_started_as_heading {
-            let whitespace_len = remaining
-                .find(|ch: char| !ch.is_whitespace())
-                .unwrap_or(remaining.len());
-            let whitespace = &remaining[..whitespace_len];
-            if remaining[whitespace_len..].starts_with("**")
-                && (whitespace.is_empty() || whitespace.contains('\n'))
-            {
-                let newline_count = whitespace.chars().filter(|ch| *ch == '\n').count();
-                for _ in 0..newline_count.max(2) {
-                    separated.push('\n');
-                }
-                remaining = &remaining[whitespace_len..];
-            }
-        }
-    }
-    separated.push_str(remaining);
-    separated
+    let mut summary = reasoning_summary::ReasoningSummary::default();
+    let mut normalized = summary.push(text);
+    normalized.push_str(&summary.finish());
+    normalized
 }
 
 fn normalize_restored_chatgpt_reasoning(history: &mut [Message]) {
@@ -3783,28 +3746,6 @@ fn normalize_restored_chatgpt_reasoning(history: &mut [Message]) {
             }
         }
     }
-}
-
-fn reasoning_summary_stream_delta(raw: &str, emitted: &mut String) -> Option<String> {
-    let mut visible = normalize_reasoning_summary_text(raw);
-    for partial_comment_start in ["<!-", "<!", "<"] {
-        if raw.ends_with(partial_comment_start) && visible.ends_with(partial_comment_start) {
-            visible.truncate(visible.len() - partial_comment_start.len());
-            break;
-        }
-    }
-    while visible.ends_with([' ', '\t']) {
-        visible.pop();
-    }
-    if let Some(before_star) = visible.strip_suffix('*') {
-        let stable = before_star.trim_end();
-        if stable.ends_with("**") {
-            visible.truncate(stable.len());
-        }
-    }
-    let delta = visible.strip_prefix(emitted.as_str())?.to_string();
-    *emitted = visible;
-    (!delta.is_empty()).then_some(delta)
 }
 
 const EXTERNAL_TOOL_TIMEOUT_SECS: u64 = 60;
@@ -3889,7 +3830,7 @@ enum ProcInputOutcome {
 struct LiveToolOutput {
     call_id: String,
     name: String,
-    tx: Option<tokio::sync::mpsc::Sender<AgentEvent>>,
+    tx: Option<LiveOutputSender>,
 }
 
 impl LiveToolOutput {
@@ -3904,7 +3845,7 @@ impl LiveToolOutput {
             text,
         };
         if let Some(tx) = &self.tx {
-            let _ = tx.try_send(event);
+            tx(event);
         } else if let Ok(value) = serde_json::to_value(event) {
             JsonSink::emit_json_line(&value);
         }
@@ -4041,10 +3982,92 @@ where
                 capture.push(&buf[..n]);
                 live.push(&buf[..n]);
             }
-            Err(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                capture.mark_stopped_early();
+                break;
+            }
         }
     }
     live.finish();
+    capture
+}
+
+async fn collect_external_stderr<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+    live: Option<LiveToolOutput>,
+    interrupt: Arc<AtomicBool>,
+    stop_progress: Option<Arc<AtomicBool>>,
+) -> LimitedByteCapture {
+    use tokio::io::AsyncReadExt as _;
+    let Some(live) = live else {
+        return collect_async_limited(reader, cap).await;
+    };
+    let mut capture = LimitedByteCapture::new(cap);
+    let mut buffer = [0u8; 8192];
+    let mut line = [0u8; 64];
+    let mut used = 0;
+    let mut overlong = false;
+    let mut last = None;
+    let started = std::time::Instant::now();
+    loop {
+        let count = match reader.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                capture.mark_stopped_early();
+                break;
+            }
+        };
+        for part in buffer[..count].split_inclusive(|byte| *byte == b'\n') {
+            if overlong {
+                capture.push(part);
+            } else if used + part.len() > line.len() {
+                capture.push(&line[..used]);
+                capture.push(part);
+                overlong = true;
+            } else {
+                line[used..used + part.len()].copy_from_slice(part);
+                used += part.len();
+            }
+            if !part.ends_with(b"\n") {
+                continue;
+            }
+            if !overlong {
+                let raw = &line[..used - 1];
+                let phase = match raw.strip_suffix(b"\r").unwrap_or(raw) {
+                    b"DEXT_PROGRESS benchmark" => Some((0, "Benchmark")),
+                    b"DEXT_PROGRESS checks" => Some((1, "Checks")),
+                    b"DEXT_PROGRESS git" => Some((2, "Git")),
+                    b"DEXT_PROGRESS saving" => Some((3, "Saving")),
+                    _ => None,
+                };
+                if let Some((ordinal, label)) = phase {
+                    if last.is_none_or(|last| ordinal > last)
+                        && !interrupt.load(Ordering::SeqCst)
+                        && !stop_progress
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                    {
+                        last = Some(ordinal);
+                        live.emit(
+                            "progress",
+                            format!("{label} · {:.1}s\n", started.elapsed().as_secs_f64()),
+                        );
+                    }
+                } else {
+                    capture.push(&line[..used]);
+                }
+            }
+            used = 0;
+            overlong = false;
+        }
+    }
+    if !overlong {
+        capture.push(&line[..used]);
+    }
     capture
 }
 
@@ -4471,6 +4494,7 @@ fn run_sync_command_limited_with_scratch(
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     configure_std_process_group(&mut cmd);
+    let started = std::time::Instant::now();
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn {spawn_label}: {e}"))?;
@@ -4512,56 +4536,76 @@ fn run_sync_command_limited_with_scratch(
         }
     };
 
-    if let Some(data) = stdin_data
-        && let Some(mut si) = child.stdin.take()
-        && let Err(error) = si.write_all(data.as_bytes())
-    {
-        process_tree.terminate_std_child(&mut child);
-        let _ = out_handle.join();
-        let _ = err_handle.join();
-        return Err(format!("failed to write {spawn_label} stdin: {error}"));
-    }
-
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                process_tree.terminate_after_root_exit();
-                break status;
-            }
-            Ok(None) => {}
-            Err(e) => {
+    let status = std::thread::scope(|scope| {
+        let mut writer = if let Some(data) = stdin_data {
+            let Some(mut stdin) = child.stdin.take() else {
                 process_tree.terminate_std_child(&mut child);
-                let _ = out_handle.join();
-                let _ = err_handle.join();
-                return Err(format!("wait failed: {e}"));
+                return Err(format!("{spawn_label} did not provide piped input"));
+            };
+            match std::thread::Builder::new()
+                .name("dext-child-stdin".to_string())
+                .spawn_scoped(scope, move || stdin.write_all(data.as_bytes()))
+            {
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    process_tree.terminate_std_child(&mut child);
+                    return Err(format!("start {spawn_label} stdin writer: {error}"));
+                }
             }
-        }
-        if started.elapsed() >= timeout {
-            process_tree.terminate_std_child(&mut child);
-            let out = out_handle
+        } else {
+            None
+        };
+        let join_writer = |handle: std::thread::ScopedJoinHandle<'_, io::Result<()>>| {
+            handle
                 .join()
-                .map_err(|_| "stdout reader panicked".to_string())??;
-            let err = err_handle
-                .join()
-                .map_err(|_| "stderr reader panicked".to_string())??;
-            return Err(format!(
-                "timed out after {}s running {spawn_label}\n--- stdout ---\n{}--- stderr ---\n{}",
-                timeout.as_secs(),
-                out.render("stdout"),
-                err.render("stderr"),
-            ));
+                .map_err(|_| "stdin writer panicked".to_string())?
+                .map_err(|error| format!("failed to write {spawn_label} stdin: {error}"))
+        };
+        let mut backoff = Duration::from_micros(200);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    process_tree.terminate_after_root_exit();
+                    if let Some(handle) = writer.take() {
+                        join_writer(handle)?;
+                    }
+                    return Ok(Some(status));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    process_tree.terminate_std_child(&mut child);
+                    return Err(format!("wait failed: {error}"));
+                }
+            }
+            if writer.as_ref().is_some_and(|handle| handle.is_finished())
+                && let Err(error) = join_writer(writer.take().expect("finished writer"))
+            {
+                process_tree.terminate_std_child(&mut child);
+                return Err(error);
+            }
+            if started.elapsed() >= timeout {
+                // Reap before the scope joins a writer blocked on the child's pipe.
+                process_tree.terminate_std_child(&mut child);
+                return Ok(None);
+            }
+            std::thread::sleep(backoff.min(timeout.saturating_sub(started.elapsed())));
+            backoff = (backoff * 2).min(Duration::from_millis(10));
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    };
+    });
 
-    let out = out_handle
-        .join()
-        .map_err(|_| "stdout reader panicked".to_string())??;
-    let err = err_handle
-        .join()
-        .map_err(|_| "stderr reader panicked".to_string())??;
-    Ok((out, err, status.code().unwrap_or(-1)))
+    let out = out_handle.join();
+    let err = err_handle.join();
+    let status = status?;
+    let out = out.map_err(|_| "stdout reader panicked".to_string())??;
+    let err = err.map_err(|_| "stderr reader panicked".to_string())??;
+    match status {
+        Some(status) => Ok((out, err, status.code().unwrap_or(-1))),
+        None => Err(format!(
+            "timed out after {timeout:?} running {spawn_label}\n--- stdout ---\n{}--- stderr ---\n{}",
+            out.render("stdout"),
+            err.render("stderr"),
+        )),
+    }
 }
 
 fn run_sync_command_limited(
@@ -4677,6 +4721,7 @@ fn internal_git_command(cwd: &Path, args: &[&str], filter_drivers: &[String]) ->
     cmd.args(args).current_dir(cwd);
     scrub_git_env_from_std_command(&mut cmd);
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_CONFIG_SYSTEM", null_device)
         .env("GIT_CONFIG_GLOBAL", null_device)
         .env("GIT_ATTR_NOSYSTEM", "1")
@@ -4685,7 +4730,8 @@ fn internal_git_command(cwd: &Path, args: &[&str], filter_drivers: &[String]) ->
 }
 
 fn git_commit_filter_drivers(cwd: &Path) -> std::result::Result<Vec<String>, String> {
-    let args = ["config", "--null", "--name-only", "--list"];
+    // The user-facing commit path has different system/global config sources.
+    let args = ["config", "--includes", "--null", "--name-only", "--list"];
     let mut command = Command::new("git");
     command
         .args(["--no-pager", "--no-optional-locks"])
@@ -4756,17 +4802,39 @@ fn internal_git_filter_drivers_with_timeout(
     cwd: &Path,
     timeout: std::time::Duration,
 ) -> std::result::Result<Vec<String>, String> {
-    let args = ["config", "--null", "--name-only", "--list"];
+    let started = std::time::Instant::now();
+    if let Some(drivers) = git_filter_cache::discover(cwd, timeout)? {
+        return Ok(drivers);
+    }
+    let args = ["config", "--includes", "--null", "--name-only", "--list"];
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err("git config enumeration timed out".to_string());
+    }
     let output = run_internal_command_limited(
         internal_git_command(cwd, &args, &[]),
         "git config --name-only --list",
-        timeout,
+        remaining,
     )?;
     git_filter_drivers_from_output(&output)
 }
 
-fn internal_git_filter_drivers(cwd: &Path) -> std::result::Result<Vec<String>, String> {
-    internal_git_filter_drivers_with_timeout(cwd, internal_git_timeout())
+// Keep hardening for status (index refresh can invoke clean filters) and all
+// unrecognized commands. Exempt only plumbing that does not convert file data.
+fn internal_git_needs_filter_discovery(args: &[&str]) -> bool {
+    !matches!(
+        args.first().copied(),
+        Some(
+            "rev-parse"
+                | "ls-files"
+                | "show-ref"
+                | "for-each-ref"
+                | "update-ref"
+                | "merge-base"
+                | "symbolic-ref"
+                | "config"
+        )
+    )
 }
 
 fn run_internal_git_command_with_timeout(
@@ -4775,7 +4843,11 @@ fn run_internal_git_command_with_timeout(
     timeout: std::time::Duration,
 ) -> std::result::Result<InternalCommandOutput, String> {
     let started = std::time::Instant::now();
-    let filter_drivers = internal_git_filter_drivers_with_timeout(cwd, timeout)?;
+    let filter_drivers = if internal_git_needs_filter_discovery(args) {
+        internal_git_filter_drivers_with_timeout(cwd, timeout)?
+    } else {
+        Vec::new()
+    };
     let remaining = timeout.saturating_sub(started.elapsed());
     if remaining.is_zero() {
         return Err(format!(
@@ -4795,13 +4867,7 @@ pub(crate) fn run_internal_git_command(
     cwd: &Path,
     args: &[&str],
 ) -> std::result::Result<InternalCommandOutput, String> {
-    let filter_drivers = internal_git_filter_drivers(cwd)?;
-    let label = format!("git {}", args.join(" "));
-    run_internal_command_limited(
-        internal_git_command(cwd, args, &filter_drivers),
-        &label,
-        internal_git_timeout(),
-    )
+    run_internal_git_command_with_timeout(cwd, args, internal_git_timeout())
 }
 
 pub(crate) fn run_internal_secret_command(command: &str) -> Option<String> {
@@ -4931,7 +4997,6 @@ fn build_provider_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(provider_connect_timeout())
         .no_gzip()
-        .no_brotli()
         .http1_only()
         .build()
         .expect("build provider HTTP client")
@@ -5421,10 +5486,17 @@ fn translate_exclude_globs_for_rg(extra: Vec<String>) -> Vec<String> {
         let arg = &extra[idx];
         if arg == "--glob" || arg == "-g" {
             if let Some(glob) = extra.get(idx + 1) {
-                out.push(arg.clone());
                 if rg_negated_glob_is_recursive(glob) {
-                    out.push(format!("!**/{}/**", glob.trim_start_matches('!')));
+                    let dir_only = glob.ends_with('/');
+                    let body = glob.trim_start_matches('!').trim_end_matches('/');
+                    out.push(arg.clone());
+                    out.push(format!("!**/{body}/**"));
+                    if !dir_only {
+                        out.push(arg.clone());
+                        out.push(format!("!**/{body}"));
+                    }
                 } else {
+                    out.push(arg.clone());
                     out.push(glob.clone());
                 }
                 idx += 2;
@@ -5434,7 +5506,12 @@ fn translate_exclude_globs_for_rg(extra: Vec<String>) -> Vec<String> {
             }
         } else if let Some(glob) = arg.strip_prefix("--glob=") {
             if rg_negated_glob_is_recursive(glob) {
-                out.push(format!("--glob=!**/{}/**", glob.trim_start_matches('!')));
+                let dir_only = glob.ends_with('/');
+                let body = glob.trim_start_matches('!').trim_end_matches('/');
+                out.push(format!("--glob=!**/{body}/**"));
+                if !dir_only {
+                    out.push(format!("--glob=!**/{body}"));
+                }
             } else {
                 out.push(arg.clone());
             }
@@ -6024,7 +6101,10 @@ fn http_tool_blocked_addrs_reason(host: &str, addrs: &[SocketAddr]) -> Option<St
 
 fn http_tool_metadata_host(host: &str) -> bool {
     let normalized = host.trim_end_matches('.').to_ascii_lowercase();
-    matches!(normalized.as_str(), "metadata" | "metadata.google.internal")
+    matches!(
+        normalized.as_str(),
+        "metadata" | "metadata.google.internal" | "metadata.goog" | "instance-data.ec2.internal"
+    )
 }
 
 fn http_tool_blocked_ip_reason(ip: IpAddr) -> Option<&'static str> {
@@ -6034,21 +6114,32 @@ fn http_tool_blocked_ip_reason(ip: IpAddr) -> Option<&'static str> {
             if v6.is_unspecified() {
                 return Some("IPv6 unspecified address");
             }
+            if v6.is_loopback() {
+                return (!http_tool_allow_loopback()).then_some("IPv6 loopback address");
+            }
+            let segments = v6.segments();
+            let first = segments[0];
+            if segments[..3] == [0x64, 0xff9b, 1] || first == 0x2002 || segments[..2] == [0x2001, 0]
+            {
+                return Some("IPv6 translation or tunneling prefix");
+            }
+            if segments[..4] == [0x100, 0, 0, 0] {
+                return Some("IPv6 discard-only address");
+            }
             if let Some(v4) = http_tool_ipv6_embedded_ipv4(v6)
                 && http_tool_blocked_ipv4_reason(v4).is_some()
             {
                 return Some("IPv4-embedded IPv6 blocked address");
             }
-            let first = v6.segments()[0];
-            if v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
-                return (!http_tool_allow_link_local()).then_some("AWS IPv6 metadata address");
+            if v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                && !http_tool_allow_link_local()
+            {
+                return Some("AWS IPv6 metadata address");
             }
             if v6.is_multicast() {
                 return Some("IPv6 multicast address");
             }
-            if v6.is_loopback() && !http_tool_allow_loopback() {
-                Some("IPv6 loopback address")
-            } else if first & 0xfe00 == 0xfc00 && !http_tool_allow_private() {
+            if first & 0xfe00 == 0xfc00 && !http_tool_allow_private() {
                 Some("IPv6 unique-local address")
             } else if first & 0xffc0 == 0xfec0 && !http_tool_allow_private() {
                 Some("IPv6 deprecated site-local address")
@@ -6067,7 +6158,7 @@ fn http_tool_ipv4_is_shared(v4: Ipv4Addr) -> bool {
 }
 
 fn http_tool_blocked_ipv4_reason(v4: Ipv4Addr) -> Option<&'static str> {
-    let [first, _, _, _] = v4.octets();
+    let [first, second, third, _] = v4.octets();
     if first == 0 {
         return Some("IPv4 current-network address");
     }
@@ -6077,12 +6168,16 @@ fn http_tool_blocked_ipv4_reason(v4: Ipv4Addr) -> Option<&'static str> {
     if v4.is_multicast() {
         return Some("IPv4 multicast address");
     }
-    if v4 == Ipv4Addr::new(100, 100, 100, 200) {
-        return (!http_tool_allow_link_local()).then_some("cloud metadata address");
+    if first >= 240
+        || (first == 192 && second == 0 && third == 0)
+        || (first == 198 && matches!(second, 18 | 19))
+    {
+        return Some("IPv4 reserved or special-use address");
     }
-    if v4.is_unspecified() {
-        Some("IPv4 unspecified address")
-    } else if v4.is_loopback() && !http_tool_allow_loopback() {
+    if v4 == Ipv4Addr::new(100, 100, 100, 200) && !http_tool_allow_link_local() {
+        return Some("cloud metadata address");
+    }
+    if v4.is_loopback() && !http_tool_allow_loopback() {
         Some("IPv4 loopback address")
     } else if v4.is_link_local() && !http_tool_allow_link_local() {
         Some("IPv4 link-local address")
@@ -6097,7 +6192,10 @@ fn http_tool_blocked_ipv4_reason(v4: Ipv4Addr) -> Option<&'static str> {
 
 fn http_tool_ipv6_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     let segments = v6.segments();
-    if segments[..5] != [0, 0, 0, 0, 0] || !matches!(segments[5], 0 | 0xffff) {
+    let mapped_or_compatible =
+        segments[..5] == [0, 0, 0, 0, 0] && matches!(segments[5], 0 | 0xffff);
+    let well_known_nat64 = segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+    if !mapped_or_compatible && !well_known_nat64 {
         return None;
     }
     Some(Ipv4Addr::new(
@@ -6550,8 +6648,17 @@ async fn read_http_response_limited(
     };
     let mut stream = resp.bytes_stream();
     let mut capture = LimitedByteCapture::new(capture_cap);
+    let mut interrupt_tick = tokio::time::interval(Duration::from_millis(25));
+    interrupt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        match read_stream_next_chunk(&mut stream, &interrupt, "killed by interrupt (^C)").await {
+        match read_stream_next_chunk(
+            &mut stream,
+            &interrupt,
+            "killed by interrupt (^C)",
+            &mut interrupt_tick,
+        )
+        .await
+        {
             Ok(Some(chunk)) => {
                 let remaining = read_ceiling.saturating_sub(capture.observed_bytes);
                 let take = remaining.min(chunk.len());
@@ -8161,7 +8268,11 @@ fn execute_tool_with_cache_for_context(
             } else {
                 text_tool_capture_cap(context_mode)
             };
-            let metadata = regular_file_metadata(&path)?;
+            if interrupt.is_some_and(|interrupt| interrupt.load(Ordering::Relaxed)) {
+                return Err("read_file interrupted by user".to_string());
+            }
+            let (file, metadata) = session::open_regular_file(&path)
+                .map_err(|error| format!("reading {}: {error}", path.display()))?;
             let signature = file_signature_from_metadata(&metadata);
 
             if let (Some(limit), Some(cache)) = (limit, read_cache)
@@ -8171,7 +8282,6 @@ fn execute_tool_with_cache_for_context(
                 return Ok(out);
             }
 
-            let file = std::fs::File::open(&path).map_err(|e| format!("{e}"))?;
             let mut reader = std::io::BufReader::new(file);
             let mut capture = LimitedTextCapture::new(cap);
             let mut emitted = 0usize;
@@ -8197,12 +8307,12 @@ fn execute_tool_with_cache_for_context(
                 }
 
                 let next_line_no = line_no.saturating_add(1);
-                let prefix = format!("{next_line_no}\t");
+                let prefix = (next_line_no >= offset).then(|| format!("{next_line_no}\t"));
                 let retain_limit = if next_line_no < offset {
                     0
                 } else {
                     cap.saturating_sub(capture.kept.len())
-                        .saturating_sub(prefix.len())
+                        .saturating_sub(prefix.as_ref().map_or(0, String::len))
                         .saturating_sub(1)
                 };
                 let Some((line, observed_line_bytes, truncated)) =
@@ -8211,9 +8321,7 @@ fn execute_tool_with_cache_for_context(
                     break;
                 };
                 line_no = next_line_no;
-                if line_no < offset {
-                    continue;
-                }
+                let Some(prefix) = prefix else { continue };
                 let rendered = format!("{prefix}{line}\n");
                 let observed_rendered_bytes = prefix
                     .len()
@@ -8236,9 +8344,14 @@ fn execute_tool_with_cache_for_context(
                 eof_at = Some(line_no);
             }
             if let Some(cache) = read_cache
+                && reader
+                    .get_ref()
+                    .metadata()
+                    .ok()
+                    .is_some_and(|meta| file_signature_from_metadata(&meta) == signature)
                 && let Ok(mut cache) = cache.lock()
             {
-                cache.record_window(path.clone(), signature, cached_lines, eof_at);
+                cache.record_window(path, signature, cached_lines, eof_at);
             }
 
             if let Some(next_offset) = next_offset {
@@ -8264,32 +8377,7 @@ fn execute_tool_with_cache_for_context(
         }
         "read_symbol" => {
             let path_str = input["path"].as_str().ok_or("missing path")?;
-            let symbol = input["symbol"]
-                .as_str()
-                .map(str::trim)
-                .filter(|symbol| !symbol.is_empty());
-            if symbol.is_some_and(|symbol| symbol.chars().any(char::is_control)) {
-                return Err("symbol must not contain control characters".to_string());
-            }
-            if symbol.is_some_and(|symbol| symbol.len() > read_symbol::SELECTOR_MAX_BYTES) {
-                return Err(format!(
-                    "symbol exceeds the {} byte limit",
-                    read_symbol::SELECTOR_MAX_BYTES
-                ));
-            }
-            let line = match input["line"].as_u64() {
-                Some(value) => Some(
-                    usize::try_from(value)
-                        .ok()
-                        .filter(|value| *value > 0)
-                        .ok_or("line must be a positive integer")?,
-                ),
-                None if input["line"].is_null() => None,
-                None => return Err("line must be a positive integer".to_string()),
-            };
-            if (symbol.is_some() as usize) + (line.is_some() as usize) != 1 {
-                return Err("provide exactly one of symbol or line".to_string());
-            }
+            let selector = read_symbol::selector(input)?;
             let context = match input["context"].as_u64() {
                 Some(value) if value <= 50 => value as usize,
                 Some(_) => return Err("context must be an integer from 0 through 50".to_string()),
@@ -8310,10 +8398,6 @@ fn execute_tool_with_cache_for_context(
                     error
                 }
             })?;
-            let selector = symbol.map_or_else(
-                || read_symbol::Selector::Line(line.expect("selector checked")),
-                read_symbol::Selector::Symbol,
-            );
             let rust = path
                 .extension()
                 .and_then(|extension| extension.to_str())
@@ -8327,44 +8411,44 @@ fn execute_tool_with_cache_for_context(
                 read_file_explicit_capture_cap(context_mode),
             )
         }
-        "write_file" => {
-            let prepared = prepared_mutation
-                .ok_or("internal error: write_file dispatch is missing its prepared mutation")?;
-            let path = prepared.path().to_path_buf();
-            let before = (!prepared.is_new_file()).then(|| prepared.before_text().to_string());
-            let after = prepared.after_text().to_string();
+        "write_file" | "edit_file" | "multi_edit" => {
+            let prepared = prepared_mutation.ok_or_else(|| {
+                format!("internal error: {name} dispatch is missing its prepared mutation")
+            })?;
+            let count = if name == "multi_edit" {
+                input["edits"]
+                    .as_array()
+                    .ok_or("missing edits array")?
+                    .len()
+            } else {
+                1
+            };
             mutation_preview::apply_prepared_mutation(root, &prepared)?;
-            Ok(write_file_result_with_diff(
-                &path,
-                root,
-                before.as_deref(),
-                &after,
-            ))
-        }
-        "edit_file" => {
-            let prepared = prepared_mutation
-                .ok_or("internal error: edit_file dispatch is missing its prepared mutation")?;
-            let path = prepared.path().to_path_buf();
-            let before = prepared.before_text().to_string();
-            let after = prepared.after_text().to_string();
-            mutation_preview::apply_prepared_mutation(root, &prepared)?;
-            Ok(edit_result_with_diff(1, &path, root, &before, &after))
-        }
-        "multi_edit" => {
-            let edits = input["edits"].as_array().ok_or("missing edits array")?;
-            let prepared = prepared_mutation
-                .ok_or("internal error: multi_edit dispatch is missing its prepared mutation")?;
-            let path = prepared.path().to_path_buf();
-            let before = prepared.before_text().to_string();
-            let after = prepared.after_text().to_string();
-            mutation_preview::apply_prepared_mutation(root, &prepared)?;
-            Ok(edit_result_with_diff(
-                edits.len(),
-                &path,
-                root,
-                &before,
-                &after,
-            ))
+            if let Some(cache) = read_cache
+                && let Ok(mut cache) = cache.lock()
+            {
+                cache.clear();
+            }
+            let path = prepared.path();
+            let after = prepared.after_text();
+            if !prepared.is_new_file() && prepared.before_text() == after {
+                return Ok(format!(
+                    "No changes: {} already has the requested content",
+                    path.strip_prefix(root).unwrap_or(path).display()
+                ));
+            }
+            if name == "write_file" {
+                let before = (!prepared.is_new_file()).then(|| prepared.before_text());
+                Ok(write_file_result_with_diff(path, root, before, after))
+            } else {
+                Ok(edit_result_with_diff(
+                    count,
+                    path,
+                    root,
+                    prepared.before_text(),
+                    after,
+                ))
+            }
         }
         "bash" => Err("bash must go through execute_bash_async".to_string()),
         "git_commit" => Err("git_commit must go through execute_git_commit_async".to_string()),
@@ -9661,6 +9745,20 @@ async fn execute_external_async_status(
     interrupt: Arc<AtomicBool>,
     policy: ExternalExecutionPolicy,
 ) -> std::result::Result<(String, String, i32), String> {
+    execute_external_with_progress(bin, args, stdin_data, cwd, interrupt, policy, None, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_external_with_progress(
+    bin: &str,
+    args: &[String],
+    stdin_data: Option<&str>,
+    cwd: &Path,
+    interrupt: Arc<AtomicBool>,
+    policy: ExternalExecutionPolicy,
+    live_output: Option<LiveToolOutput>,
+    require_complete_stdout: bool,
+) -> std::result::Result<(String, String, i32), String> {
     use tokio::io::AsyncWriteExt;
 
     let executable = if bin.eq_ignore_ascii_case("bash") {
@@ -9694,6 +9792,9 @@ async fn execute_external_async_status(
         cmd.stdin(std::process::Stdio::null());
     }
 
+    if interrupt.load(Ordering::SeqCst) {
+        return Err(format!("{bin} was not executed: interrupted by user"));
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn {bin}: {e} (is it on PATH?)"))?;
@@ -9709,7 +9810,16 @@ async fn execute_external_async_status(
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
     let out_task = tokio::spawn(collect_async_limited(stdout, policy.stdout_cap));
-    let err_task = tokio::spawn(collect_async_limited(stderr, policy.stderr_cap));
+    let stop_progress = live_output
+        .as_ref()
+        .map(|_| Arc::new(AtomicBool::new(false)));
+    let err_task = tokio::spawn(collect_external_stderr(
+        stderr,
+        policy.stderr_cap,
+        live_output,
+        interrupt.clone(),
+        stop_progress.clone(),
+    ));
 
     let deadline = tokio::time::Instant::now() + policy.timeout;
     if let Some(data) = stdin_data
@@ -9735,6 +9845,9 @@ async fn execute_external_async_status(
         match outcome {
             ProcInputOutcome::Written(Ok(())) => {}
             ProcInputOutcome::Written(Err(error)) => {
+                if let Some(flag) = &stop_progress {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 process_tree.terminate_tokio_child(&mut child).await;
                 let _ = await_process_captures(
                     out_task,
@@ -9746,6 +9859,9 @@ async fn execute_external_async_status(
                 return Err(format!("failed to write {bin} stdin: {error}"));
             }
             ProcInputOutcome::Timeout => {
+                if let Some(flag) = &stop_progress {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 process_tree.terminate_tokio_child(&mut child).await;
                 let _ = await_process_captures(
                     out_task,
@@ -9760,6 +9876,9 @@ async fn execute_external_async_status(
                 ));
             }
             ProcInputOutcome::Interrupt => {
+                if let Some(flag) = &stop_progress {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 process_tree.terminate_tokio_child(&mut child).await;
                 let _ = await_process_captures(
                     out_task,
@@ -9794,6 +9913,9 @@ async fn execute_external_async_status(
                 break s;
             }
             ProcWaitOutcome::Exited(Err(e)) => {
+                if let Some(flag) = &stop_progress {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 process_tree.terminate_tokio_child(&mut child).await;
                 let _ = await_process_captures(
                     out_task,
@@ -9805,6 +9927,9 @@ async fn execute_external_async_status(
                 return Err(format!("wait failed: {e}"));
             }
             ProcWaitOutcome::Interrupt => {
+                if let Some(flag) = &stop_progress {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 process_tree.terminate_tokio_child(&mut child).await;
                 let (out, err) = await_process_captures(
                     out_task,
@@ -9820,6 +9945,9 @@ async fn execute_external_async_status(
                 ));
             }
             ProcWaitOutcome::Timeout => {
+                if let Some(flag) = &stop_progress {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 process_tree.terminate_tokio_child(&mut child).await;
                 let (out, err) = await_process_captures(
                     out_task,
@@ -9840,11 +9968,20 @@ async fn execute_external_async_status(
 
     let (out, err) =
         await_process_captures(out_task, err_task, policy.stdout_cap, policy.stderr_cap).await;
-    Ok((
-        out.render("stdout"),
-        err.render("stderr"),
-        status.code().unwrap_or(-1),
-    ))
+    let stdout = if require_complete_stdout && status.success() {
+        if out.stopped_early {
+            return Err(format!(
+                "{bin} stdout capture incomplete after process cleanup"
+            ));
+        }
+        if out.truncated {
+            return Err(format!("{bin} stdout exceeds its capture limit"));
+        }
+        String::from_utf8(out.head).map_err(|_| format!("{bin} stdout is not UTF-8"))?
+    } else {
+        out.render("stdout")
+    };
+    Ok((stdout, err.render("stderr"), status.code().unwrap_or(-1)))
 }
 
 async fn execute_external_async(
@@ -10161,9 +10298,9 @@ fn live_output_for_tool(
     sink: &dyn EventSink,
     call_id: &str,
     name: &str,
-    _input: &Value,
+    is_runtime: bool,
 ) -> Option<LiveToolOutput> {
-    if name != "bash" {
+    if name != "bash" && !is_runtime {
         return None;
     }
     let tx = sink.live_output_sender();
@@ -10656,6 +10793,8 @@ fn summarize_call(name: &str, input: &Value) -> String {
                 format!("read_symbol: {symbol} @ {path}")
             } else if let Some(line) = input["line"].as_u64() {
                 format!("read_symbol: line {line} @ {path}")
+            } else if input["outline"].as_bool() == Some(true) {
+                format!("read_symbol: outline @ {path}")
             } else {
                 format!("read_symbol: ? @ {path}")
             }
@@ -11065,11 +11204,10 @@ fn scan_prompt_context_files(root: &Path, filename: &str) -> PromptContextScan {
             let content_hash = sha256_hex_bytes(content.as_bytes());
             let trimmed = content.trim();
             if !trimmed.is_empty() {
-                let display = dir.strip_prefix(root).unwrap_or(dir).display();
-                let label = if display.to_string().is_empty() {
+                let label = if dir == root {
                     ".".to_string()
                 } else {
-                    format!("/{display}")
+                    dir.display().to_string()
                 };
                 scan.sections
                     .push((label, candidate, trimmed.to_string(), content_hash));
@@ -12032,7 +12170,7 @@ const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("/session", "alias for /sessions"),
             ("/hooks [reload]", "show hook config or reload from disk"),
             (
-                "/undo [--apply|--list|--repair|<id>]",
+                "/undo [--diff [id]|--apply|--list|--repair|<id>]",
                 "preview, restore, or repair checkpoints",
             ),
             ("/version", "show dext version"),
@@ -13113,6 +13251,15 @@ fn slash_command_name(text: &str) -> Option<&str> {
             | "undo"
     )
     .then_some(cmd)
+}
+
+fn is_login_cancel_command(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    words.next() == Some("/login")
+        && words
+            .next()
+            .is_some_and(|arg| arg.eq_ignore_ascii_case("cancel"))
+        && words.next().is_none()
 }
 
 fn is_slash_command(text: &str) -> bool {
@@ -14254,16 +14401,17 @@ struct Agent {
     // Session-scoped git HTTPS credential from the masked local prompt.
     // Never serialized, logged, or shown to the model.
     git_credential: Option<LocalGitCredential>,
-    checkpoint_cache: git_checkpoints::RepoRootCache,
     checkpoint_blob_cache: git_checkpoints::UntrackedBlobCache,
     checkpoint_partial_untracked_approved: bool,
     checkpoint_ordinal: usize,
     prompt_scan_cache: Mutex<Option<PromptScanCache>>,
     prompt_scan_epoch: u64,
     image_budget_this_turn: image::ImageBudget,
+    turn_image_cache: Mutex<image::TurnImageCache>,
     // (history len, history chars) at the last session autosave; lets
     // non-critical checkpoints skip rewriting an unchanged transcript.
     last_checkpoint_signature: Option<(usize, usize)>,
+    agy_session: Option<agy_acp::AgySession>,
 }
 
 fn pack_runtime_invocation_exposes_content(invocation: &pack_runtime::RuntimeInvocation) -> bool {
@@ -14477,14 +14625,15 @@ impl Agent {
             seat_summary: None,
             privacy: PrivacyPolicy::from_env(),
             git_credential: None,
-            checkpoint_cache: git_checkpoints::RepoRootCache::new(),
             checkpoint_blob_cache: git_checkpoints::UntrackedBlobCache::default(),
             checkpoint_partial_untracked_approved: false,
             checkpoint_ordinal: 0,
             prompt_scan_cache: Mutex::new(None),
             prompt_scan_epoch: 0,
             image_budget_this_turn: image::ImageBudget::default(),
+            turn_image_cache: Mutex::default(),
             last_checkpoint_signature: None,
+            agy_session: None,
         })
     }
 
@@ -14639,7 +14788,12 @@ impl Agent {
         self.sink = sink;
     }
 
+    pub(crate) fn reset_agy_session(&mut self) {
+        self.agy_session = None;
+    }
+
     fn apply_runtime_provider(&mut self, resolved: ResolvedProviderConfig) {
+        self.reset_agy_session();
         self.provider_id = resolved.profile.id.clone();
         self.api_provider = request_contract_for_profile(&resolved.profile).api_provider();
         self.provider_profile = Some(resolved.profile);
@@ -14862,6 +15016,10 @@ impl Agent {
     }
 
     fn chat_reasoning_replay_start(&self) -> Option<usize> {
+        self.chat_reasoning_replay_start_for(&self.history)
+    }
+
+    fn chat_reasoning_replay_start_for(&self, messages: &[Message]) -> Option<usize> {
         let has_tools = self.model_supports_tools()
             && (!self.tools.is_empty()
                 || self
@@ -14869,10 +15027,19 @@ impl Agent {
                     .as_ref()
                     .is_some_and(|runtime| runtime.all_tools().next().is_some()));
         if self.deepseek_chat_enabled() && has_tools {
-            Some(self.reasoning_route_start())
+            let route_start = messages
+                .iter()
+                .rposition(|message| {
+                    message.role == "user"
+                        && message.content.iter().any(|block| {
+                            matches!(block, Block::Text { text } if text.starts_with(PROVIDER_ROUTE_CONTINUATION_PREFIX))
+                        })
+                })
+                .map_or(0, |index| index + 1);
+            Some(route_start)
         } else if self.local_llama_reasoning_enabled() {
             Some(
-                self.history
+                messages
                     .iter()
                     .rposition(is_fresh_user_prompt_message)
                     .unwrap_or(0),
@@ -15360,7 +15527,10 @@ impl Agent {
         {
             return None;
         }
-        self.thinking_effort = ThinkingEffort::Medium;
+        self.set_thinking_effort(ThinkingEffort::Medium);
+        self.sink.emit(AgentEvent::ThinkingEffortChanged {
+            effort: self.thinking_effort,
+        });
         Some(format!(
             "runtime model mitigation: {} implementation phase uses medium effort to favor concrete tool calls over analysis narration; keep xhigh for review/debug phases.",
             self.model
@@ -15645,6 +15815,9 @@ impl Agent {
     /// Pre-warm the TCP+TLS connection to the provider API by sending a
     /// lightweight request. The actual API call will reuse the warm connection.
     fn prewarm_connection(&self) {
+        if self.request_contract() == RequestContract::AcpStdio {
+            return;
+        }
         let client = self.client.get_or_init(build_provider_http_client).clone();
         let url = provider_request_url(&self.base_url, self.request_contract());
         // Fire-and-forget HEAD request to warm TLS
@@ -15740,6 +15913,10 @@ impl Agent {
     }
 
     fn set_sandbox_root(&mut self, root: PathBuf) -> Result<()> {
+        self.set_sandbox_root_with_session(root, self.session_id.clone())
+    }
+
+    fn set_sandbox_root_with_session(&mut self, root: PathBuf, session_id: String) -> Result<()> {
         let root = std::fs::canonicalize(&root)
             .with_context(|| format!("canonicalizing sandbox root {}", root.display()))?;
         if !std::fs::metadata(&root)
@@ -15748,22 +15925,23 @@ impl Agent {
         {
             anyhow::bail!("sandbox root is not a directory: {}", root.display());
         }
-        let next_lock_path = session_state_lock_path(&root, &self.session_id);
+        // Lock the destination identity before changing either root or session id.
+        let next_lock_path = session_state_lock_path(&root, &session_id);
         let same_session = self
             .state_lock
             .as_ref()
             .is_some_and(|lock| lock.path == next_lock_path);
         let next_lock = if self.session_enabled && !same_session {
-            Some(Arc::new(SessionStateLock::acquire(
-                &root,
-                &self.session_id,
-            )?))
+            Some(Arc::new(SessionStateLock::acquire(&root, &session_id)?))
         } else {
             None
         };
         git_checkpoints::normalize_existing_checkpoint_storage(&root)
             .map_err(anyhow::Error::msg)?;
         self.retire_background_session("sandbox")?;
+        if let Ok(mut cache) = self.read_cache.lock() {
+            cache.clear();
+        }
 
         let root_changed = self.sandbox_root != root;
         let project_changed = project_key(&self.sandbox_root) != project_key(&root);
@@ -15785,11 +15963,12 @@ impl Agent {
             self.seat_summary = None;
         }
         self.suppress_pack_activation = false;
+        self.reset_agy_session();
         self.sandbox_root = root;
+        self.session_id = session_id;
         self.shelf_registry = shelves::ShelfRegistry::discover(&self.sandbox_root);
         self.hooks = Hooks::load(&self.sandbox_root);
         self.git_context = git_summary(&self.sandbox_root);
-        self.checkpoint_cache = git_checkpoints::RepoRootCache::new();
         self.checkpoint_blob_cache = git_checkpoints::UntrackedBlobCache::default();
         self.checkpoint_partial_untracked_approved = false;
         self.checkpoint_ordinal = 0;
@@ -15913,6 +16092,9 @@ impl Agent {
                 history_messages: self.history.len(),
                 compacted: false,
                 ui_methods: self.sink.ui_methods(),
+                continuation_slots: Some(
+                    runtime.continuation_slots(self.pending_pack_runtime_prompts.len()),
+                ),
             },
             self.interrupt.clone(),
             self.sandbox_profile,
@@ -16126,7 +16308,7 @@ impl Agent {
                 .as_ref()
                 .map(|runtime| runtime.pack_name.clone())
                 .context("pack runtime UI request has no active runtime")?;
-            let response = self.sink.request_ui(&pack_name, &ui_request);
+            let response = self.sink.request_ui(&pack_name, &ui_request).await;
             if self.interrupt.load(Ordering::SeqCst) {
                 bail!("pack runtime UI request interrupted");
             }
@@ -16150,6 +16332,9 @@ impl Agent {
                     history_messages: self.history.len(),
                     compacted: context.compacted,
                     ui_methods: self.sink.ui_methods(),
+                    continuation_slots: Some(
+                        runtime.continuation_slots(self.pending_pack_runtime_prompts.len()),
+                    ),
                 },
                 self.interrupt.clone(),
                 self.sandbox_profile,
@@ -16193,6 +16378,7 @@ impl Agent {
         input: &Value,
         turn_id: &str,
         iteration: u32,
+        live_output: Option<LiveToolOutput>,
     ) -> std::result::Result<String, String> {
         let runtime = self
             .active_pack_runtime
@@ -16201,7 +16387,11 @@ impl Agent {
         let sandbox_profile = self.sandbox_profile;
         let invocation = pack_runtime::invoke(
             &runtime,
-            pack_runtime::RuntimeEvent::Tool { name, input },
+            pack_runtime::RuntimeEvent::Tool {
+                name,
+                input,
+                live_output,
+            },
             &self.sandbox_root,
             &self.session_id,
             pack_runtime::RuntimeContext {
@@ -16210,12 +16400,20 @@ impl Agent {
                 history_messages: self.history.len(),
                 compacted: false,
                 ui_methods: self.sink.ui_methods(),
+                continuation_slots: Some(
+                    runtime.continuation_slots(self.pending_pack_runtime_prompts.len()),
+                ),
             },
             self.interrupt.clone(),
             sandbox_profile,
         )
         .await
         .map_err(|error| format!("{error:#}"))?;
+        if self.interrupt.load(Ordering::SeqCst) {
+            return Err(
+                "pack runtime interrupted; inspect project state before retrying".to_owned(),
+            );
+        }
         let (content, ui_request, explicit_continuation) = self
             .apply_pack_runtime_invocation(invocation, false)
             .map_err(|error| format!("{error:#}"))?;
@@ -16255,6 +16453,9 @@ impl Agent {
                 history_messages: self.history.len(),
                 compacted,
                 ui_methods: self.sink.ui_methods(),
+                continuation_slots: Some(
+                    runtime.continuation_slots(self.pending_pack_runtime_prompts.len()),
+                ),
             },
             self.interrupt.clone(),
             self.sandbox_profile,
@@ -16411,7 +16612,7 @@ impl Agent {
         if !git_checkpoints::tool_needs_checkpoint(name, input) {
             return Ok(());
         }
-        let Some(git_root) = self.checkpoint_cache.get(&self.sandbox_root)? else {
+        let Some(git_root) = git_checkpoints::repo_root(&self.sandbox_root)? else {
             return Ok(());
         };
         let paths_hint: Vec<String> = input["path"]
@@ -17315,6 +17516,7 @@ impl Agent {
         let valid_ids = Self::tool_use_ids_in_messages(history);
         let interrupt = Some(self.interrupt.as_ref());
         let current_image_target = self.image_disclosure_target();
+        let image_cache = &self.turn_image_cache;
         let mut image_budget = image::ImageBudget::default();
         let mut msgs = vec![OaiMessage {
             role: "system".to_string(),
@@ -17384,7 +17586,12 @@ impl Agent {
                             message_index,
                             current_turn_start,
                         ) {
-                            match active_image_wire(&reference, interrupt, &mut image_budget) {
+                            match active_image_wire_cached(
+                                &reference,
+                                interrupt,
+                                &mut image_budget,
+                                image_cache,
+                            ) {
                                 Ok((media_type, data)) => json!([
                                     {"type": "text", "text": "Approved workspace image"},
                                     {"type": "image_url", "image_url": {"url": format!("data:{media_type};base64,{data}")}}
@@ -17518,6 +17725,7 @@ impl Agent {
         let valid_ids = Self::tool_use_ids_in_messages(history);
         let interrupt = Some(self.interrupt.as_ref());
         let current_image_target = self.image_disclosure_target();
+        let image_cache = &self.turn_image_cache;
         let mut image_budget = image::ImageBudget::default();
         let mut items = Vec::new();
         let mut msg_counter = 0usize;
@@ -17588,7 +17796,12 @@ impl Agent {
                             message_index,
                             current_turn_start,
                         ) {
-                            match active_image_wire(&reference, interrupt, &mut image_budget) {
+                            match active_image_wire_cached(
+                                &reference,
+                                interrupt,
+                                &mut image_budget,
+                                image_cache,
+                            ) {
                                 Ok((media_type, data)) => json!([{
                                     "type": "input_image",
                                     "image_url": format!("data:{media_type};base64,{data}"),
@@ -17937,11 +18150,12 @@ impl Agent {
                     self.kimi_model_allows_empty_thinking_signature(),
                 );
                 let prompt_cache_enabled = self.model_supports_prompt_cache();
-                let mut messages = anthropic_wire_messages(
+                let mut messages = anthropic_wire_messages_cached(
                     &messages,
                     prompt_cache_enabled,
                     &self.image_disclosure_target(),
                     Some(self.interrupt.as_ref()),
+                    &self.turn_image_cache,
                 )?;
                 append_runtime_env_block(&mut messages, sys_env);
                 let system = system_blocks_with_cache_control(sys_blocks, prompt_cache_enabled);
@@ -17972,6 +18186,9 @@ impl Agent {
                     Ok((url, bytes))
                 }
             }
+            RequestContract::AcpStdio => {
+                anyhow::bail!("agy uses ACP stdio transport, not HTTP streaming requests")
+            }
         }
     }
 
@@ -17986,6 +18203,9 @@ impl Agent {
                     .await
             }
             RequestContract::AnthropicMessages => self.read_stream(resp).await,
+            RequestContract::AcpStdio => {
+                anyhow::bail!("agy uses ACP stdio transport, not HTTP SSE responses")
+            }
         }
     }
 
@@ -18139,10 +18359,11 @@ impl Agent {
                 session::SESSION_HEADER_MAX_BYTES
             );
         }
-        let mut data = Vec::new();
-        writeln!(&mut data, "{header}")?;
+        let mut data = header.into_bytes();
+        data.push(b'\n');
         for m in &self.history {
-            writeln!(&mut data, "{}", serde_json::to_string(m)?)?;
+            serde_json::to_writer(&mut data, m)?;
+            data.push(b'\n');
         }
         // Transcripts carry whatever the user typed and every tool output;
         // treat them as secrets (0600) so a leaked credential in the
@@ -18217,6 +18438,7 @@ impl Agent {
         }
         match self.save_latest_session() {
             Ok(path) => {
+                self.reset_agy_session();
                 self.last_checkpoint_at = Some(std::time::Instant::now());
                 self.last_checkpoint_signature = Some(signature);
                 self.append_latest_log(
@@ -18238,8 +18460,7 @@ impl Agent {
         path: &Path,
         expected_seat: Option<&str>,
     ) -> Result<PathBuf> {
-        let file =
-            std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let file = session::open_session_file(path)?;
         let mut reader = io::BufReader::new(file);
         let header = read_session_header_line(&mut reader, path)?;
         let source_version = persisted_session_source_version(header.trim_end())?;
@@ -18406,22 +18627,19 @@ impl Agent {
             })
             && saved_session_id.as_deref() == Some(self.session_id.as_str())
             && runtime_root == self.sandbox_root;
-        self.retire_background_session("session_load")?;
+        // Continue the saved state directory. Forks keep their fresh id and take no lock.
+        let saved_id =
+            saved_session_id.filter(|id| self.session_enabled && is_valid_session_id(id));
+        if let Some(restored) = restored_sandbox {
+            let id = saved_id.unwrap_or_else(|| self.session_id.clone());
+            self.set_sandbox_root_with_session(restored, id)?;
+        } else if let Some(saved) = saved_id.filter(|id| id != &self.session_id) {
+            self.adopt_session_id(saved)?;
+        } else {
+            self.retire_background_session("session_load")?;
+        }
         if reloading_current {
             usage = self.session_usage;
-        }
-        if let Some(restored) = restored_sandbox {
-            self.set_sandbox_root(restored)?;
-        }
-        // Continue the saved session's state dir (todos, git-auth, logs) rather
-        // than starting a fresh one per process. Forks disable session state
-        // and keep their fresh id.
-        if self.session_enabled
-            && let Some(saved) = saved_session_id
-            && saved != self.session_id
-            && is_valid_session_id(&saved)
-        {
-            self.adopt_session_id(saved)?;
         }
 
         let saved_model = model.clone();
@@ -18458,6 +18676,7 @@ impl Agent {
             };
         }
         self.refresh_context_window();
+        self.reset_agy_session();
         self.system = system;
         self.allowed.clear();
         self.session_usage = usage;
@@ -18542,6 +18761,7 @@ impl Agent {
             if self.session_enabled {
                 self.save_latest_session()
                     .context("persisting reconciled tool results before provider use")?;
+                self.reset_agy_session();
                 self.last_checkpoint_at = Some(std::time::Instant::now());
                 self.last_checkpoint_signature = Some((self.history.len(), self.history_chars()));
             }
@@ -18612,8 +18832,12 @@ impl Agent {
     }
 
     fn history_chars(&self) -> usize {
-        let reasoning_replay_start = self.chat_reasoning_replay_start();
-        self.history
+        self.history_chars_for(&self.history)
+    }
+
+    pub(crate) fn history_chars_for(&self, messages: &[Message]) -> usize {
+        let reasoning_replay_start = self.chat_reasoning_replay_start_for(messages);
+        messages
             .iter()
             .enumerate()
             .map(|(message_index, m)| {
@@ -18978,54 +19202,111 @@ impl Agent {
                 .required_anthropic_thinking_for_model(&model, ThinkingEffort::Low)
                 .is_some();
         let max_tokens = compact_summary_max_tokens(self.thinking_effort, thinking);
-        let bytes = if contract.is_responses() {
-            serde_json::to_vec(&build_responses_summary_body(
+        let pricing = self
+            .provider_profile
+            .as_ref()
+            .and_then(|profile| resolve_model_spec(profile, &model).pricing)
+            .as_ref()
+            .map_or_else(
+                || {
+                    usage_pricing_for(
+                        &self.provider_id,
+                        contract.api_provider(),
+                        &self.base_url,
+                        &model,
+                    )
+                },
+                |pricing| usage_pricing_from_env(UsagePricing::from(pricing)),
+            );
+        let override_wire_cost = provider_cost_estimate_overrides_wire_cost(
+            &self.provider_id,
+            contract.api_provider(),
+            &model,
+        );
+        let input_tokens = (user_text.len() as u64).div_ceil(4).max(1);
+        if contract == RequestContract::AcpStdio {
+            if user_text.len() > PROVIDER_JSON_BODY_CAP {
+                anyhow::bail!("summary request exceeded byte limit");
+            }
+            let binary = agy_acp::resolve_agy_binary().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "agy CLI binary not found on PATH. Install Antigravity CLI (`agy`) or set DEXT_AGY_PATH."
+                )
+            })?;
+            return Ok(compaction::SummaryRequest {
+                transport: compaction::SummaryTransport::Acp(agy_acp::AcpSummaryRequest {
+                    binary,
+                    model: model.clone(),
+                    system_prompt: COMPACT_SYSTEM.to_string(),
+                    user_text,
+                    first_byte: self.first_byte_timeout(),
+                    idle: self.stream_idle_timeout(),
+                }),
                 contract,
-                &model,
-                &user_text,
-                effort.as_deref(),
-                self.reasoning_mode_for_model(&model),
-                max_tokens,
-            ))?
-        } else if contract == RequestContract::OpenAiChatCompletions {
-            let (max_tokens, max_completion_tokens) =
-                oai_output_token_caps(&self.provider_id, &model, max_tokens);
-            serde_json::to_vec(&OaiRequest {
-                model: &model,
-                max_tokens,
-                max_completion_tokens,
-                messages: vec![
-                    OaiMessage {
-                        role: "system".into(),
-                        content: Some(Value::String(COMPACT_SYSTEM.into())),
-                        reasoning_content: None,
-                        tool_calls: None,
-                        tool_call_id: None,
-                    },
-                    OaiMessage {
-                        role: "user".into(),
-                        content: Some(Value::String(user_text.clone())),
-                        reasoning_content: None,
-                        tool_calls: None,
-                        tool_call_id: None,
-                    },
-                ],
-                tools: Vec::new(),
-                stream: false,
-                stream_options: None,
-                reasoning_effort: None,
-                thinking: self
-                    .deepseek_chat_enabled()
-                    .then_some(DeepSeekThinking { r#type: "disabled" }),
-                grammar: None,
-                chat_template_kwargs: compact_summary_chat_template_kwargs(
-                    &self.provider_id,
-                    self.route_api_provider(),
-                    &self.base_url,
-                ),
-            })?
-        } else {
-            self.build_anthropic_summary_request(&model, &user_text, max_tokens)?
+                first_byte: self.first_byte_timeout(),
+                idle: self.stream_idle_timeout(),
+                provider: self.provider_id.clone(),
+                model,
+                pricing,
+                pricing_override: pricing_env_override_is_set(),
+                override_wire_cost,
+                input_tokens,
+                speculative: false,
+            });
+        }
+        let bytes = match contract {
+            RequestContract::OpenAiResponses | RequestContract::ChatGptResponses => {
+                serde_json::to_vec(&build_responses_summary_body(
+                    contract,
+                    &model,
+                    &user_text,
+                    effort.as_deref(),
+                    self.reasoning_mode_for_model(&model),
+                    max_tokens,
+                ))?
+            }
+            RequestContract::OpenAiChatCompletions => {
+                let (max_tokens, max_completion_tokens) =
+                    oai_output_token_caps(&self.provider_id, &model, max_tokens);
+                serde_json::to_vec(&OaiRequest {
+                    model: &model,
+                    max_tokens,
+                    max_completion_tokens,
+                    messages: vec![
+                        OaiMessage {
+                            role: "system".into(),
+                            content: Some(Value::String(COMPACT_SYSTEM.into())),
+                            reasoning_content: None,
+                            tool_calls: None,
+                            tool_call_id: None,
+                        },
+                        OaiMessage {
+                            role: "user".into(),
+                            content: Some(Value::String(user_text.clone())),
+                            reasoning_content: None,
+                            tool_calls: None,
+                            tool_call_id: None,
+                        },
+                    ],
+                    tools: Vec::new(),
+                    stream: false,
+                    stream_options: None,
+                    reasoning_effort: None,
+                    thinking: self
+                        .deepseek_chat_enabled()
+                        .then_some(DeepSeekThinking { r#type: "disabled" }),
+                    grammar: None,
+                    chat_template_kwargs: compact_summary_chat_template_kwargs(
+                        &self.provider_id,
+                        self.route_api_provider(),
+                        &self.base_url,
+                    ),
+                })?
+            }
+            RequestContract::AnthropicMessages => {
+                self.build_anthropic_summary_request(&model, &user_text, max_tokens)?
+            }
+            RequestContract::AcpStdio => unreachable!("handled above"),
         };
         if bytes.len() > PROVIDER_JSON_BODY_CAP {
             anyhow::bail!("summary request exceeded byte limit");
@@ -19052,30 +19333,11 @@ impl Agent {
             subscription.then_some(self.claude_session_id.as_str()),
         )?
         .build()?;
-        let pricing = self
-            .provider_profile
-            .as_ref()
-            .and_then(|profile| resolve_model_spec(profile, &model).pricing)
-            .as_ref()
-            .map_or_else(
-                || {
-                    usage_pricing_for(
-                        &self.provider_id,
-                        contract.api_provider(),
-                        &self.base_url,
-                        &model,
-                    )
-                },
-                |pricing| usage_pricing_from_env(UsagePricing::from(pricing)),
-            );
-        let override_wire_cost = provider_cost_estimate_overrides_wire_cost(
-            &self.provider_id,
-            contract.api_provider(),
-            &model,
-        );
         Ok(compaction::SummaryRequest {
-            client: self.http_client().clone(),
-            request,
+            transport: compaction::SummaryTransport::Http {
+                client: self.http_client().clone(),
+                request,
+            },
             contract,
             first_byte: self.first_byte_timeout(),
             idle: self.stream_idle_timeout(),
@@ -19084,7 +19346,7 @@ impl Agent {
             pricing,
             pricing_override: pricing_env_override_is_set(),
             override_wire_cost,
-            input_tokens: (user_text.len() as u64).div_ceil(4).max(1),
+            input_tokens,
             speculative: false,
         })
     }
@@ -19099,9 +19361,10 @@ impl Agent {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(25));
         let result = loop {
             if self.interrupt.load(Ordering::SeqCst) {
-                worker.cancel.store(true, Ordering::SeqCst);
+                worker.request_cancel();
             }
             tokio::select! {
+                biased;
                 result = &mut worker.task => break result.context("summary worker join")?,
                 _ = tick.tick() => {}
             }
@@ -19121,6 +19384,7 @@ impl Agent {
         }
         if result.is_err() {
             self.session_usage.add(usage);
+            self.ensure_session_usage_cost();
             self.sink.emit(AgentEvent::UsageUpdate {
                 turn: Usage::default(),
                 session: self.session_usage,
@@ -19264,6 +19528,7 @@ impl Agent {
             self.history = old;
             return Err(error).context("persisting compacted history before application");
         }
+        self.reset_agy_session();
         self.last_checkpoint_at = Some(std::time::Instant::now());
         self.last_checkpoint_signature = Some((self.history.len(), self.history_chars()));
 
@@ -19323,12 +19588,14 @@ impl Agent {
     ) -> Result<()> {
         self.interrupt.store(false, Ordering::SeqCst);
         self.image_budget_this_turn = image::ImageBudget::default();
+        self.turn_image_cache = Mutex::default();
         // Invalidate prior image grants even when auth refresh fails before history changes.
         self.prompt_scan_epoch = self.prompt_scan_epoch.wrapping_add(1);
         self.begin_provider_turn();
         self.sink.emit(AgentEvent::TurnStart);
         self.append_latest_log("chat_start", &format!("chars={}", user_input.len()));
         let result = self.chat_inner(user_input, explicit_pack).await;
+        self.turn_image_cache = Mutex::default();
         if result.is_err() {
             self.settle_background("turn_error_or_interrupt").await;
             let interrupted = self.interrupt.load(Ordering::SeqCst);
@@ -19493,6 +19760,12 @@ impl Agent {
             self.append_latest_log("model_mitigation", &note);
         }
 
+        if self.request_contract() == RequestContract::AcpStdio && !agy_acp::agy_binary_available()
+        {
+            anyhow::bail!(
+                "agy CLI binary not found on PATH. Install Antigravity CLI (`agy`) or set DEXT_AGY_PATH."
+            );
+        }
         if self.provider_requires_api_key && self.api_key.trim().is_empty() {
             anyhow::bail!(
                 "missing credentials for provider '{}'. run `/login {}` in REPL or `dext auth login {}`.",
@@ -19623,213 +19896,221 @@ impl Agent {
             // are allowed per request round. Neither invalid call is executed.
             let mut context_overflow_compact_attempted = false;
             let mut malformed_tool_call_recovery_attempted = false;
-            let parsed_stream = 'stream_retry: loop {
-                let wire_tools = self.wire_tools();
-                let (url, req_body) = self.build_streaming_request_interruptible(
+            let parsed_stream = if self.request_contract() == RequestContract::AcpStdio {
+                self.run_agy_acp_turn(
                     &sys_stable,
                     &sys_env,
-                    &sys_blocks,
-                    &wire_tools,
-                    chatgpt_session_id.as_deref().unwrap_or("dext"),
                     request_effort_override,
-                )?;
-                let req_body = provider::ProviderRequestBody::encode(
-                    self.request_contract(),
-                    req_body,
-                    &self.interrupt,
-                )?;
-                if req_body.gzip {
-                    self.append_latest_log(
-                        "provider_request_encoding",
-                        &format!(
-                            "contract={} encoding=gzip json_bytes={} wire_bytes={}",
-                            self.request_contract().as_str(),
-                            req_body.json_bytes,
-                            req_body.bytes.len()
-                        ),
-                    );
-                }
-                stream_attempt += 1;
-                if stream_attempt > 1 && !self.quiet_stream_events {
-                    self.sink.emit(AgentEvent::ThinkingPreviewDiscarded);
-                }
-                let mut attempt: u32 = 0;
-                let resp = loop {
-                    if self.interrupt.load(Ordering::SeqCst) {
-                        anyhow::bail!("interrupted by user before provider response");
-                    }
-                    attempt += 1;
-                    let builder = self
-                        .provider_post(&url)?
-                        .header("content-type", "application/json")
-                        .header("accept", "text/event-stream");
-                    let extended_anthropic_cache = self.request_contract()
-                        == RequestContract::AnthropicMessages
-                        && extended_prompt_cache_ttl().is_some()
-                        && self.model_supports_prompt_cache();
-                    let anthropic_subscription = self.anthropic_subscription_active();
-                    let request_session_id = if anthropic_subscription {
-                        Some(self.claude_session_id.as_str())
-                    } else {
-                        chatgpt_session_id.as_deref()
-                    };
-                    let req = apply_provider_headers(
-                        req_body.apply(builder),
-                        self.request_contract(),
-                        &self.api_key,
-                        self.provider_profile.as_ref().is_some_and(|profile| {
-                            is_official_kimi_profile(profile, &self.base_url)
-                        }),
-                        anthropic_subscription,
-                        extended_anthropic_cache,
-                        request_session_id,
+                    &mut iterations,
+                    &turn_id,
+                    objective.apply_fixes_allowed(),
+                    &mut turn_state,
+                    &mut denied_signatures,
+                    &mut hooks_approval_decided,
+                    &mut hooks_approved,
+                    &mut action_contract_must_mutate,
+                    &mut action_contract_no_mutation_turns,
+                )
+                .await?
+            } else {
+                'stream_retry: loop {
+                    let wire_tools = self.wire_tools();
+                    let (url, req_body) = self.build_streaming_request_interruptible(
+                        &sys_stable,
+                        &sys_env,
+                        &sys_blocks,
+                        &wire_tools,
+                        chatgpt_session_id.as_deref().unwrap_or("dext"),
+                        request_effort_override,
                     )?;
-                    let applied = try_apply_runtime_controls_for_stream(self);
-                    if applied.aborted_stream {
-                        break 'stream_retry ParsedProviderStream::stopped("runtime_control");
+                    let req_body = provider::ProviderRequestBody::encode(
+                        self.request_contract(),
+                        req_body,
+                        &self.interrupt,
+                    )?;
+                    if req_body.gzip {
+                        self.append_latest_log(
+                            "provider_request_encoding",
+                            &format!(
+                                "contract={} encoding=gzip json_bytes={} wire_bytes={}",
+                                self.request_contract().as_str(),
+                                req_body.json_bytes,
+                                req_body.bytes.len()
+                            ),
+                        );
                     }
-                    let mut interrupt_ticker =
-                        tokio::time::interval(std::time::Duration::from_millis(25));
-                    let first_byte_timeout = self.first_byte_timeout();
-                    let first_byte_deadline = tokio::time::sleep(first_byte_timeout);
-                    tokio::pin!(first_byte_deadline);
-                    let send = req.send();
-                    tokio::pin!(send);
-                    let res = loop {
-                        tokio::select! {
-                            _ = async {
-                                loop {
-                                    if self.interrupt.load(Ordering::SeqCst) {
-                                        break;
-                                    }
-                                    interrupt_ticker.tick().await;
-                                }
-                            } => anyhow::bail!("interrupted by user before provider response"),
-                            msg = queued_runtime_control_waiter(&mut self.runtime_control_rx) => {
-                                let runtime_control = apply_runtime_control_for_stream(self, msg);
-                                if runtime_control.aborted_stream {
-                                    break 'stream_retry ParsedProviderStream::stopped("runtime_control");
-                                }
-                                continue;
-                            },
-                            res = &mut send => {
-                                break res.map_err(ProviderTransportError::Request)
-                            },
-                            _ = &mut first_byte_deadline => {
-                                break Err(ProviderTransportError::FirstByteTimeout(first_byte_timeout))
-                            },
+                    stream_attempt += 1;
+                    if stream_attempt > 1 && !self.quiet_stream_events {
+                        self.sink.emit(AgentEvent::ThinkingPreviewDiscarded);
+                    }
+                    let mut attempt: u32 = 0;
+                    let resp = loop {
+                        if self.interrupt.load(Ordering::SeqCst) {
+                            anyhow::bail!("interrupted by user before provider response");
                         }
-                    };
-                    match res {
-                        Ok(r) if r.status().is_success() => break r,
-                        Ok(r) => {
-                            let status = r.status();
-                            let code = status.as_u16();
-                            let retry_after = r
-                                .headers()
-                                .get("retry-after")
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|s| s.parse::<u64>().ok());
-                            let text = read_provider_error_body(r, self.stream_idle_timeout())
-                                .await
-                                .unwrap_or_else(|error| {
-                                    format!("[provider error body unavailable: {error}]")
-                                });
-                            self.record_provider_http_failure(status, &text, retry_after);
-                            let plan = orchestrator::classify_http_failure(code, &text);
+                        attempt += 1;
+                        let builder = self
+                            .provider_post(&url)?
+                            .header("content-type", "application/json")
+                            .header("accept", "text/event-stream");
+                        let extended_anthropic_cache = self.request_contract()
+                            == RequestContract::AnthropicMessages
+                            && extended_prompt_cache_ttl().is_some()
+                            && self.model_supports_prompt_cache();
+                        let anthropic_subscription = self.anthropic_subscription_active();
+                        let request_session_id = if anthropic_subscription {
+                            Some(self.claude_session_id.as_str())
+                        } else {
+                            chatgpt_session_id.as_deref()
+                        };
+                        let req = apply_provider_headers(
+                            req_body.apply(builder),
+                            self.request_contract(),
+                            &self.api_key,
+                            self.provider_profile.as_ref().is_some_and(|profile| {
+                                is_official_kimi_profile(profile, &self.base_url)
+                            }),
+                            anthropic_subscription,
+                            extended_anthropic_cache,
+                            request_session_id,
+                        )?;
+                        let applied = try_apply_runtime_controls_for_stream(self);
+                        if applied.aborted_stream {
+                            break 'stream_retry ParsedProviderStream::stopped("runtime_control");
+                        }
+                        let mut interrupt_ticker =
+                            tokio::time::interval(std::time::Duration::from_millis(25));
+                        let first_byte_timeout = self.first_byte_timeout();
+                        let first_byte_deadline = tokio::time::sleep(first_byte_timeout);
+                        tokio::pin!(first_byte_deadline);
+                        let send = req.send();
+                        tokio::pin!(send);
+                        let res = loop {
+                            tokio::select! {
+                                _ = async {
+                                    loop {
+                                        if self.interrupt.load(Ordering::SeqCst) {
+                                            break;
+                                        }
+                                        interrupt_ticker.tick().await;
+                                    }
+                                } => anyhow::bail!("interrupted by user before provider response"),
+                                msg = queued_runtime_control_waiter(&mut self.runtime_control_rx) => {
+                                    let runtime_control = apply_runtime_control_for_stream(self, msg);
+                                    if runtime_control.aborted_stream {
+                                        break 'stream_retry ParsedProviderStream::stopped("runtime_control");
+                                    }
+                                    continue;
+                                },
+                                res = &mut send => {
+                                    break res.map_err(ProviderTransportError::Request)
+                                },
+                                _ = &mut first_byte_deadline => {
+                                    break Err(ProviderTransportError::FirstByteTimeout(first_byte_timeout))
+                                },
+                            }
+                        };
+                        match res {
+                            Ok(r) if r.status().is_success() => break r,
+                            Ok(r) => {
+                                let status = r.status();
+                                let code = status.as_u16();
+                                let retry_after = r
+                                    .headers()
+                                    .get("retry-after")
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(|s| s.trim().parse::<u64>().ok());
+                                let text = read_provider_error_body(r, self.stream_idle_timeout())
+                                    .await
+                                    .unwrap_or_else(|error| {
+                                        format!("[provider error body unavailable: {error}]")
+                                    });
+                                self.record_provider_http_failure(status, &text, retry_after);
+                                let plan = orchestrator::classify_http_failure(code, &text);
 
-                            if matches!(code, 400 | 500)
-                                && stream_attempt < MAX_STREAM_ATTEMPTS
-                                && !provider_workaround_used
-                                && is_provider_tool_result_id_bug(&text)
-                                && self.rewrite_latest_tool_results_as_text_fallback()
-                            {
-                                provider_workaround_used = true;
-                                workaround_fired_this_turn = true;
-                                self.append_latest_log(
+                                if matches!(code, 400 | 500)
+                                    && stream_attempt < MAX_STREAM_ATTEMPTS
+                                    && !provider_workaround_used
+                                    && is_provider_tool_result_id_bug(&text)
+                                    && self.rewrite_latest_tool_results_as_text_fallback()
+                                {
+                                    provider_workaround_used = true;
+                                    workaround_fired_this_turn = true;
+                                    self.append_latest_log(
                                 "provider_workaround",
                                 "flattened latest tool_result blocks to plain text after provider tool_result-id bug",
                             );
-                                self.sink.emit(AgentEvent::Warn(
+                                    self.sink.emit(AgentEvent::Warn(
                                 "[provider workaround] recovered from tool_result parsing bug; retrying request"
                                     .to_string(),
                             ));
-                                continue 'stream_retry;
-                            }
-
-                            if !context_overflow_compact_attempted
-                                && stream_attempt < MAX_STREAM_ATTEMPTS
-                                && matches!(code, 400 | 413)
-                                && orchestrator::stream_error_is_context_overflow(&text)
-                            {
-                                context_overflow_compact_attempted = true;
-                                if self.compact_for_context_overflow("http", &text).await {
                                     continue 'stream_retry;
                                 }
-                            }
 
-                            if !plan.retry || attempt >= MAX_HTTP_ATTEMPTS {
-                                let error = http_status_error(status, &text);
-                                let error = if plan.retry {
-                                    format!(
-                                        "{error}\nProvider retry budget exhausted after {attempt} attempts on {}/{}. Retry later or select another route with /provider or /model.",
-                                        self.provider_id, self.model
-                                    )
-                                } else {
-                                    error
-                                };
-                                self.append_latest_log(
-                                    "http_error",
-                                    &format!("kind={} {error}", plan.label()),
-                                );
-                                anyhow::bail!(error);
-                            }
-                            let wait = retry_after
-                                .unwrap_or_else(|| jittered_backoff_secs(1u64 << (attempt - 1)));
-                            self.append_latest_log(
-                                "http_retry",
-                                &format!(
-                                    "attempt={attempt} kind={} status={} wait={wait}s",
-                                    plan.label(),
-                                    http_status_label(status)
-                                ),
-                            );
-                            let retry_reason =
-                                format!("{} HTTP {}", plan.label(), http_status_label(status));
-                            last_retry_reason = Some(retry_reason.clone());
-                            self.sink.emit(AgentEvent::HttpRetry {
-                                attempt,
-                                wait_secs: wait,
-                                reason: retry_reason,
-                            });
-                            turn_state.record_http_retry();
-                            emit_external_telemetry(self.sink.as_mut(), &turn_state);
-                            let runtime_controls = self.interrupt_aware_sleep(wait).await;
-                            if runtime_controls.aborted_stream {
-                                break 'stream_retry ParsedProviderStream::stopped(
-                                    "runtime_control",
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            let plan = orchestrator::classify_transport_failure(
-                                e.is_connect(),
-                                e.is_timeout(),
-                            );
-                            if plan.retry && attempt < MAX_HTTP_ATTEMPTS {
-                                let wait = jittered_backoff_secs(1u64 << (attempt - 1));
+                                if !context_overflow_compact_attempted
+                                    && stream_attempt < MAX_STREAM_ATTEMPTS
+                                    && matches!(code, 400 | 413)
+                                    && orchestrator::stream_error_is_context_overflow(&text)
+                                {
+                                    context_overflow_compact_attempted = true;
+                                    if self.compact_for_context_overflow("http", &text).await {
+                                        compacted_this_turn = true;
+                                        continue 'stream_retry;
+                                    }
+                                }
+
+                                const MAX_RETRY_AFTER_SECS: u64 = 120;
+                                if plan.retry
+                                    && let Some(secs) = retry_after
+                                    && secs > MAX_RETRY_AFTER_SECS
+                                {
+                                    let error = format!(
+                                        "{}\nProvider requested Retry-After {secs}s (exceeds {MAX_RETRY_AFTER_SECS}s retry cap) on {}/{}. Retry later or select another route with /provider or /model.",
+                                        http_status_error(status, &text),
+                                        self.provider_id,
+                                        self.model
+                                    );
+                                    self.append_latest_log(
+                                        "http_error",
+                                        &format!("kind={} {error}", plan.label()),
+                                    );
+                                    anyhow::bail!(error);
+                                }
+
+                                if !plan.retry || attempt >= MAX_HTTP_ATTEMPTS {
+                                    let error = http_status_error(status, &text);
+                                    let error = if plan.retry {
+                                        format!(
+                                            "{error}\nProvider retry budget exhausted after {attempt} attempts on {}/{}. Retry later or select another route with /provider or /model.",
+                                            self.provider_id, self.model
+                                        )
+                                    } else {
+                                        error
+                                    };
+                                    self.append_latest_log(
+                                        "http_error",
+                                        &format!("kind={} {error}", plan.label()),
+                                    );
+                                    anyhow::bail!(error);
+                                }
+                                let wait = retry_after.unwrap_or_else(|| {
+                                    jittered_backoff_secs(1u64 << (attempt - 1))
+                                });
                                 self.append_latest_log(
                                     "http_retry",
                                     &format!(
-                                        "attempt={attempt} kind={} err={e} wait={wait}s",
-                                        plan.label()
+                                        "attempt={attempt} kind={} status={} wait={wait}s",
+                                        plan.label(),
+                                        http_status_label(status)
                                     ),
                                 );
-                                last_retry_reason = Some(format!("{} {e}", plan.label()));
+                                let retry_reason =
+                                    format!("{} HTTP {}", plan.label(), http_status_label(status));
+                                last_retry_reason = Some(retry_reason.clone());
                                 self.sink.emit(AgentEvent::HttpRetry {
                                     attempt,
                                     wait_secs: wait,
-                                    reason: format!("{} {e}", plan.label()),
+                                    reason: retry_reason,
                                 });
                                 turn_state.record_http_retry();
                                 emit_external_telemetry(self.sink.as_mut(), &turn_state);
@@ -19839,80 +20120,111 @@ impl Agent {
                                         "runtime_control",
                                     );
                                 }
-                                continue;
                             }
-                            self.append_latest_log(
-                                "http_error",
-                                &format!("kind={} request failed: {e}", plan.label()),
-                            );
-                            return Err(e.into());
+                            Err(e) => {
+                                let plan = orchestrator::classify_transport_failure(
+                                    e.is_connect(),
+                                    e.is_timeout(),
+                                );
+                                if plan.retry && attempt < MAX_HTTP_ATTEMPTS {
+                                    let wait = jittered_backoff_secs(1u64 << (attempt - 1));
+                                    self.append_latest_log(
+                                        "http_retry",
+                                        &format!(
+                                            "attempt={attempt} kind={} err={e} wait={wait}s",
+                                            plan.label()
+                                        ),
+                                    );
+                                    last_retry_reason = Some(format!("{} {e}", plan.label()));
+                                    self.sink.emit(AgentEvent::HttpRetry {
+                                        attempt,
+                                        wait_secs: wait,
+                                        reason: format!("{} {e}", plan.label()),
+                                    });
+                                    turn_state.record_http_retry();
+                                    emit_external_telemetry(self.sink.as_mut(), &turn_state);
+                                    let runtime_controls = self.interrupt_aware_sleep(wait).await;
+                                    if runtime_controls.aborted_stream {
+                                        break 'stream_retry ParsedProviderStream::stopped(
+                                            "runtime_control",
+                                        );
+                                    }
+                                    continue;
+                                }
+                                self.append_latest_log(
+                                    "http_error",
+                                    &format!("kind={} request failed: {e}", plan.label()),
+                                );
+                                return Err(e.into());
+                            }
                         }
-                    }
-                };
+                    };
 
-                let runtime_control = try_apply_runtime_controls_for_stream(self);
-                if runtime_control.aborted_stream {
-                    break 'stream_retry ParsedProviderStream::stopped("runtime_control");
-                }
-                match self.parse_stream_response(resp).await {
-                    Ok(result) => {
-                        if let Some(reason) = stream_recovery_reason(
-                            self.request_contract(),
-                            result.stop_reason.as_deref(),
-                            result.unfinished_tool_calls,
-                        ) {
-                            self.record_provider_stream_failure(&format!(
-                                "provider returned an incomplete response ({reason})"
-                            ));
-                        } else {
-                            self.record_provider_success();
-                        }
-                        break 'stream_retry result;
-                    }
-                    Err(e)
-                        if stream_error_body(&e)
-                            .contains("runtime control changed active stream") =>
-                    {
+                    let runtime_control = try_apply_runtime_controls_for_stream(self);
+                    if runtime_control.aborted_stream {
                         break 'stream_retry ParsedProviderStream::stopped("runtime_control");
                     }
-                    Err(e) => {
-                        if self.interrupt.load(Ordering::SeqCst) {
-                            return Err(e);
-                        }
-                        let body = stream_error_body(&e);
-                        self.record_provider_stream_failure(&body);
-                        let plan = orchestrator::classify_stream_error(&body);
-                        let visible_text_streamed = self
-                            .partial_stream_text
-                            .as_ref()
-                            .is_some_and(|partial| !partial.text.is_empty());
-                        if !context_overflow_compact_attempted
-                            && stream_attempt < MAX_STREAM_ATTEMPTS
-                            && !visible_text_streamed
-                            && orchestrator::stream_error_is_context_overflow(&body)
-                        {
-                            context_overflow_compact_attempted = true;
-                            if self.compact_for_context_overflow("stream", &body).await {
-                                continue 'stream_retry;
-                            }
-                        }
-                        if !malformed_tool_call_recovery_attempted
-                            && stream_attempt < MAX_STREAM_ATTEMPTS
-                            && !visible_text_streamed
-                            && malformed_responses_tool_arguments_error(
+                    match self.parse_stream_response(resp).await {
+                        Ok(result) => {
+                            if let Some(reason) = stream_recovery_reason(
                                 self.request_contract(),
-                                &body,
-                            )
-                        {
-                            malformed_tool_call_recovery_attempted = true;
-                            let before_chars = self.history_chars();
-                            let compacted = if self.find_compact_split().is_some() {
-                                self.compact().await.is_ok() && self.history_chars() < before_chars
+                                result.stop_reason.as_deref(),
+                                result.unfinished_tool_calls,
+                            ) {
+                                self.record_provider_stream_failure(&format!(
+                                    "provider returned an incomplete response ({reason})"
+                                ));
                             } else {
-                                false
-                            };
-                            compacted_this_turn |= compacted;
-                            self.append_latest_log(
+                                self.record_provider_success();
+                            }
+                            break 'stream_retry result;
+                        }
+                        Err(e)
+                            if stream_error_body(&e)
+                                .contains("runtime control changed active stream") =>
+                        {
+                            break 'stream_retry ParsedProviderStream::stopped("runtime_control");
+                        }
+                        Err(e) => {
+                            if self.interrupt.load(Ordering::SeqCst) {
+                                return Err(e);
+                            }
+                            let body = stream_error_body(&e);
+                            self.record_provider_stream_failure(&body);
+                            let plan = orchestrator::classify_stream_error(&body);
+                            let visible_text_streamed = self
+                                .partial_stream_text
+                                .as_ref()
+                                .is_some_and(|partial| !partial.text.is_empty());
+                            if !context_overflow_compact_attempted
+                                && stream_attempt < MAX_STREAM_ATTEMPTS
+                                && !visible_text_streamed
+                                && orchestrator::stream_error_is_context_overflow(&body)
+                            {
+                                context_overflow_compact_attempted = true;
+                                if self.compact_for_context_overflow("stream", &body).await {
+                                    compacted_this_turn = true;
+                                    continue 'stream_retry;
+                                }
+                            }
+                            if !malformed_tool_call_recovery_attempted
+                                && stream_attempt < MAX_STREAM_ATTEMPTS
+                                && !visible_text_streamed
+                                && malformed_responses_tool_arguments_error(
+                                    self.request_contract(),
+                                    &body,
+                                )
+                            {
+                                malformed_tool_call_recovery_attempted = true;
+                                let before_chars = self.history_chars();
+                                let compacted = if self.find_compact_split().is_some() {
+                                    self.compact().await.is_ok()
+                                        && self.history_chars() < before_chars
+                                } else {
+                                    false
+                                };
+                                compacted_this_turn |= compacted;
+                                self.append_latest_log(
                                 "malformed_tool_call_recovery",
                                 &format!(
                                     "compacted={compacted} history_chars={before_chars}->{} body={}",
@@ -19920,65 +20232,68 @@ impl Agent {
                                     summarize_inline(&body, 240)
                                 ),
                             );
-                            self.sink.emit(AgentEvent::Warn(if compacted {
+                                self.sink.emit(AgentEvent::Warn(if compacted {
                                 "[provider recovery] ChatGPT returned malformed function arguments; compacted history and retrying once"
                                     .to_string()
                             } else {
                                 "[provider recovery] ChatGPT returned malformed function arguments; retrying once without executing the invalid call"
                                     .to_string()
                             }));
-                            self.partial_stream_text = None;
-                            continue 'stream_retry;
-                        }
-                        let partial_preserved = self.preserve_interrupted_stream();
-                        if plan.retry && stream_attempt < MAX_STREAM_ATTEMPTS {
-                            if partial_preserved {
-                                self.history.push(Message {
+                                self.partial_stream_text = None;
+                                continue 'stream_retry;
+                            }
+                            let partial_preserved = self.preserve_interrupted_stream();
+                            if plan.retry && stream_attempt < MAX_STREAM_ATTEMPTS {
+                                if partial_preserved {
+                                    self.history.push(Message {
                                     role: "user".to_string(),
                                     content: vec![Block::Text {
                                         text: "[runtime-note] The provider stream was interrupted. The preceding partial response is incomplete, not a completed answer. No tool calls from that failed response were executed. Earlier completed tool results remain valid. Continue from the saved history without repeating completed work or analysis; make the next concise tool call or finish the answer.".to_string(),
                                     }],
                                 });
-                                self.checkpoint_latest_session("after_stream_continuation_note");
-                            }
-                            let wait = jittered_backoff_secs(1u64 << (stream_attempt - 1));
-                            self.append_latest_log(
+                                    self.checkpoint_latest_session(
+                                        "after_stream_continuation_note",
+                                    );
+                                }
+                                let wait = jittered_backoff_secs(1u64 << (stream_attempt - 1));
+                                self.append_latest_log(
                                 "stream_retry",
                                 &format!(
                                     "attempt={stream_attempt} kind={} route={}/{} contract={} partial_preserved={partial_preserved} wait={wait}s body={body}",
                                     plan.label(), self.provider_id, self.model, self.request_contract().as_str()
                                 ),
                             );
-                            last_retry_reason = Some(format!("{} stream error", plan.label()));
-                            self.sink.emit(AgentEvent::HttpRetry {
-                                attempt: stream_attempt,
-                                wait_secs: wait,
-                                reason: format!("{} stream error", plan.label()),
-                            });
-                            turn_state.record_http_retry();
-                            emit_external_telemetry(self.sink.as_mut(), &turn_state);
-                            let runtime_controls = self.interrupt_aware_sleep(wait).await;
-                            if runtime_controls.aborted_stream {
-                                break 'stream_retry ParsedProviderStream::stopped(
-                                    "runtime_control",
-                                );
+                                last_retry_reason = Some(format!("{} stream error", plan.label()));
+                                self.sink.emit(AgentEvent::HttpRetry {
+                                    attempt: stream_attempt,
+                                    wait_secs: wait,
+                                    reason: format!("{} stream error", plan.label()),
+                                });
+                                turn_state.record_http_retry();
+                                emit_external_telemetry(self.sink.as_mut(), &turn_state);
+                                let runtime_controls = self.interrupt_aware_sleep(wait).await;
+                                if runtime_controls.aborted_stream {
+                                    break 'stream_retry ParsedProviderStream::stopped(
+                                        "runtime_control",
+                                    );
+                                }
+                                continue 'stream_retry;
                             }
-                            continue 'stream_retry;
-                        }
-                        self.append_latest_log(
+                            self.append_latest_log(
                             "stream_error",
                             &format!(
                                 "kind={} route={}/{} contract={} attempts={stream_attempt} partial_preserved={partial_preserved} {body}",
                                 plan.label(), self.provider_id, self.model, self.request_contract().as_str()
                             ),
                         );
-                        if plan.retry {
-                            return Err(e.context(format!(
+                            if plan.retry {
+                                return Err(e.context(format!(
                                 "Provider stream retry budget exhausted after {stream_attempt} attempts on {}/{}. Interrupted tool calls were not executed. Retry with `continue` or select another route with /provider or /model",
                                 self.provider_id, self.model
                             )));
+                            }
+                            return Err(e);
                         }
-                        return Err(e);
                     }
                 }
             };
@@ -20035,6 +20350,15 @@ impl Agent {
                 self.context_mode,
             ) {
                 self.checkpoint_latest_session("after_assistant_message");
+            }
+
+            if let Some(session) = self.agy_session.as_mut() {
+                session.mark_history_delivered(self.history.len());
+            }
+            if self.request_contract() == RequestContract::AcpStdio
+                && stop_reason.as_deref() == Some("refusal")
+            {
+                break;
             }
 
             let tool_calls: Vec<(String, String, Value)> = blocks
@@ -20500,12 +20824,14 @@ impl Agent {
              ),
         interrupted_msg: &str,
         idle_timeout: std::time::Duration,
+        ticker: &mut tokio::time::Interval,
+        mut idle_deadline: std::pin::Pin<&mut tokio::time::Sleep>,
     ) -> Result<Option<bytes::Bytes>> {
         use futures_util::StreamExt;
 
-        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(25));
-        let idle_deadline = tokio::time::sleep(idle_timeout);
-        tokio::pin!(idle_deadline);
+        idle_deadline
+            .as_mut()
+            .reset(tokio::time::Instant::now() + idle_timeout);
         loop {
             if self.interrupt.load(Ordering::SeqCst) {
                 anyhow::bail!("{interrupted_msg}");
@@ -20554,9 +20880,19 @@ impl Agent {
             .capture_openai_reasoning(chat_reasoning_enabled);
         let mut stream = resp.bytes_stream();
         let idle_timeout = self.stream_idle_timeout();
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(25));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let idle_deadline = tokio::time::sleep(idle_timeout);
+        tokio::pin!(idle_deadline);
 
         while let Some(chunk) = self
-            .read_stream_next_chunk(&mut stream, "interrupted by user", idle_timeout)
+            .read_stream_next_chunk(
+                &mut stream,
+                "interrupted by user",
+                idle_timeout,
+                &mut ticker,
+                idle_deadline.as_mut(),
+            )
             .await?
         {
             for frame in decoder.push(&chunk)? {
@@ -20710,7 +21046,7 @@ impl Agent {
             self.sink.emit(AgentEvent::TextBlockComplete(display));
             self.sink.emit(AgentEvent::ThinkingPreviewCommitted);
             self.sink.emit(AgentEvent::Warn(
-                "[provider stream interrupted] Partial response retained as incomplete; no calls from the failed response were executed.".to_string(),
+                "[provider stream interrupted] Partial response retained as incomplete. Already completed tool calls remain recorded.".to_string(),
             ));
         }
         true
@@ -20857,7 +21193,7 @@ fn validate_persisted_image_references(history: &[Message], source_version: u32)
 }
 
 fn read_session_jsonl(path: &Path) -> Result<(SessionHeader, Vec<Message>)> {
-    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let file = session::open_session_file(path)?;
     let mut reader = io::BufReader::new(file);
     let header_line = read_session_header_line(&mut reader, path)?;
     let source_version = persisted_session_source_version(header_line.trim_end())?;
@@ -20912,31 +21248,46 @@ fn render_session_listing_width(root: &Path, width: Option<usize>) -> String {
     use std::fmt::Write as _;
     let opts = list_render::ListOptions::detect_with_width(false, width);
 
-    let latest_path = latest_session_path(root);
     let sessions_root = named_sessions_dir_for_root(root);
-
-    let mut autosaved_sessions: Vec<(String, PathBuf, Option<std::time::SystemTime>)> =
-        std::fs::read_dir(&sessions_root)
-            .ok()
-            .into_iter()
-            .flat_map(|entries| entries.filter_map(|e| e.ok()))
-            .filter_map(|entry| {
-                let path = entry.path().join(format!("{LATEST_SESSION_NAME}.jsonl"));
-                if !path.exists() {
-                    return None;
+    let leaf = format!("{LATEST_SESSION_NAME}.jsonl");
+    let legacy = sessions_root.join(&leaf);
+    let legacy_stat = session::session_file_modified(&legacy);
+    let mut newest = legacy_stat.flatten().map(|time| (time, legacy.clone()));
+    let mut autosaved_count = 0usize;
+    let mut autosaved_sessions = Vec::with_capacity(SLASH_LIST_LIMIT + 1);
+    let named_records = (|| -> Result<Vec<_>> {
+        let entries = match std::fs::read_dir(&sessions_root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut named_records = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                let path = path.join(&leaf);
+                if let Some(modified) = session::session_file_modified(&path) {
+                    session::consider_latest_session(&mut newest, &path, modified);
+                    autosaved_count += 1;
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let rank = (std::cmp::Reverse(modified), name, path);
+                    let pos = autosaved_sessions.partition_point(|item| item < &rank);
+                    if pos < SLASH_LIST_LIMIT {
+                        autosaved_sessions.insert(pos, rank);
+                        autosaved_sessions.truncate(SLASH_LIST_LIMIT);
+                    }
                 }
-                let name = entry.file_name().to_string_lossy().to_string();
-                let modified = path.metadata().ok().and_then(|m| m.modified().ok());
-                Some((name, path, modified))
-            })
-            .collect();
-    autosaved_sessions.sort_by_key(|(_, _, modified)| std::cmp::Reverse(*modified));
-
-    let named_records = list_session_records_for_root(root);
-
-    let latest_exists = latest_path.exists();
+            } else if let Some(record) = session::named_session_record(path) {
+                named_records.push(record);
+            }
+        }
+        named_records.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(named_records)
+    })();
+    let latest_exists = newest.is_some() || legacy_stat.is_some();
+    let latest_path = newest.map_or(legacy, |(_, path)| path);
     let total = (if latest_exists { 1 } else { 0 })
-        + autosaved_sessions.len()
+        + autosaved_count
         + named_records.as_ref().map(|r| r.len()).unwrap_or(0);
     let mut out = String::new();
     let _ = write!(
@@ -20973,15 +21324,15 @@ fn render_session_listing_width(root: &Path, width: Option<usize>) -> String {
             opts.effective_width(),
         );
     } else {
-        for (name, path, _) in autosaved_sessions.iter().take(SLASH_LIST_LIMIT) {
+        for (_, name, path) in &autosaved_sessions {
             out.push_str(&render_session_entry(path, name, &opts, root));
         }
-        if autosaved_sessions.len() > SLASH_LIST_LIMIT {
+        if autosaved_count > SLASH_LIST_LIMIT {
             list_render::write_wrapped(
                 &mut out,
                 &format!(
                     "… [{} more session dirs omitted]",
-                    autosaved_sessions.len() - SLASH_LIST_LIMIT
+                    autosaved_count - SLASH_LIST_LIMIT
                 ),
                 2,
                 opts.effective_width(),
@@ -21241,7 +21592,7 @@ fn analyze_session_history(header: &SessionHeader, history: &[Message]) -> Sessi
     };
     let base_url = match header.provenance.api_provider {
         ApiProvider::Anthropic => "https://api.anthropic.com",
-        ApiProvider::OpenAi | ApiProvider::ChatGpt => "",
+        ApiProvider::OpenAi | ApiProvider::ChatGpt | ApiProvider::Agy => "",
     };
     let model = if header.provenance.model.is_empty() {
         &header.model
@@ -21559,85 +21910,124 @@ fn format_preview(p: &mutation_preview::MutationPreview) -> String {
     out
 }
 
+enum UndoAction<'a> {
+    List,
+    Preview {
+        selector: Option<&'a str>,
+        expand: bool,
+    },
+    Restore {
+        selector: Option<&'a str>,
+        mode: git_checkpoints::RestoreMode,
+    },
+    Repair,
+    Prune,
+}
+
+fn parse_undo_action<'a>(args: &[&'a str], cli: bool) -> Option<UndoAction<'a>> {
+    use git_checkpoints::RestoreMode;
+    let selector = |value: &str| {
+        !value.is_empty()
+            && !value.starts_with('-')
+            && !matches!(value, "list" | "repair" | "prune")
+    };
+    Some(match args {
+        [] if cli => UndoAction::List,
+        ["--list" | "list"] => UndoAction::List,
+        [] | ["--preview"] => UndoAction::Preview {
+            selector: None,
+            expand: false,
+        },
+        ["--diff"] => UndoAction::Preview {
+            selector: None,
+            expand: true,
+        },
+        ["--preview" | "--diff", id] if selector(id) => UndoAction::Preview {
+            selector: Some(id),
+            expand: args[0] == "--diff",
+        },
+        ["--repair" | "repair"] => UndoAction::Repair,
+        ["--prune" | "prune"] => UndoAction::Prune,
+        ["--apply"] => UndoAction::Restore {
+            selector: None,
+            mode: RestoreMode::Worktree,
+        },
+        [id, "--apply"] if selector(id) => UndoAction::Restore {
+            selector: Some(id),
+            mode: RestoreMode::Worktree,
+        },
+        ["--apply", id] if cli && selector(id) => UndoAction::Restore {
+            selector: Some(id),
+            mode: RestoreMode::Worktree,
+        },
+        ["--reset-head"] if cli => UndoAction::Restore {
+            selector: None,
+            mode: RestoreMode::ResetHead,
+        },
+        ["--reset-head", id] | [id, "--reset-head"] if cli && selector(id) => UndoAction::Restore {
+            selector: Some(id),
+            mode: RestoreMode::ResetHead,
+        },
+        [id] if selector(id) => UndoAction::Preview {
+            selector: Some(id),
+            expand: false,
+        },
+        _ => return None,
+    })
+}
+
+fn run_undo_action(root: &Path, action: UndoAction<'_>, limit: usize) -> Result<String, String> {
+    match action {
+        UndoAction::List => {
+            let checkpoints = git_checkpoints::list_checkpoints_read_only(root, limit)?;
+            if checkpoints.is_empty() {
+                return Ok("no checkpoints".to_string());
+            }
+            Ok(checkpoints
+                .iter()
+                .map(|cp| format!("{}  {}  {}", cp.id, cp.tool_name, cp.paths_hint.join(",")))
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        UndoAction::Preview { selector, expand } => {
+            git_checkpoints::preview_undo(root, selector, expand)
+        }
+        UndoAction::Restore { selector, mode } => {
+            let target = match selector {
+                Some(id) => git_checkpoints::find_checkpoint(root, id)?
+                    .ok_or_else(|| format!("checkpoint not found: {id}"))?,
+                None => git_checkpoints::latest_checkpoint(root)?
+                    .ok_or_else(|| "no checkpoints".to_string())?,
+            };
+            git_checkpoints::restore_worktree(root, &target, mode)
+        }
+        UndoAction::Repair => git_checkpoints::repair(root),
+        UndoAction::Prune => git_checkpoints::prune(root, None, None),
+    }
+}
+
 fn handle_undo_cli(args: &[String], root: &Path) -> i32 {
-    if args.is_empty() || args.iter().any(|a| a == "--list" || a == "list") {
-        match git_checkpoints::list_checkpoints(root, 20) {
-            Ok(cps) if cps.is_empty() => println!("no checkpoints"),
-            Ok(cps) => {
-                for cp in &cps {
-                    println!("{}  {}  {}", cp.id, cp.tool_name, cp.paths_hint.join(","));
-                }
-            }
-            Err(e) => {
-                eprintln!("error: {e}");
-                return 1;
-            }
-        }
+    let fields = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if matches!(fields.as_slice(), ["--help" | "-h"]) {
+        println!(
+            "usage: dext undo [--list|--preview [id]|--diff [id]|--apply [id]|--reset-head [id]|--repair|--prune]"
+        );
         return 0;
     }
-    if args.iter().any(|a| a == "--repair" || a == "repair") {
-        match git_checkpoints::repair(root) {
-            Ok(msg) => println!("{msg}"),
-            Err(e) => {
-                eprintln!("error: {e}");
-                return 1;
-            }
-        }
-        return 0;
-    }
-    if args.iter().any(|a| a == "--prune" || a == "prune") {
-        match git_checkpoints::prune(root, None, None) {
-            Ok(msg) => println!("{msg}"),
-            Err(e) => {
-                eprintln!("error: {e}");
-                return 1;
-            }
-        }
-        return 0;
-    }
-    let apply = args.iter().any(|a| a == "--apply");
-    let reset = args.iter().any(|a| a == "--reset-head");
-    let id_arg = args.iter().find(|a| !a.starts_with('-'));
-    let target = if let Some(id) = id_arg {
-        match git_checkpoints::find_checkpoint(root, id) {
-            Ok(Some(cp)) => cp,
-            Ok(None) => {
-                eprintln!("checkpoint not found: {id}");
-                return 1;
-            }
-            Err(e) => {
-                eprintln!("error: {e}");
-                return 1;
-            }
-        }
-    } else {
-        match git_checkpoints::latest_checkpoint(root) {
-            Ok(Some(cp)) => cp,
-            Ok(None) => {
-                eprintln!("no checkpoints");
-                return 1;
-            }
-            Err(e) => {
-                eprintln!("error: {e}");
-                return 1;
-            }
-        }
+    let Some(action) = parse_undo_action(&fields, true) else {
+        eprintln!("invalid undo arguments; see dext undo --help");
+        return 2;
     };
-    let mode = if reset {
-        git_checkpoints::RestoreMode::ResetHead
-    } else if apply {
-        git_checkpoints::RestoreMode::Worktree
-    } else {
-        git_checkpoints::RestoreMode::Preview
-    };
-    match git_checkpoints::restore_worktree(root, &target, mode) {
-        Ok(msg) => println!("{msg}"),
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
+    match run_undo_action(root, action, 20) {
+        Ok(message) => {
+            println!("{}", git_checkpoints::redact_undo_output(&message));
+            0
+        }
+        Err(error) => {
+            eprintln!("error: {}", git_checkpoints::redact_undo_output(&error));
+            1
         }
     }
-    0
 }
 
 fn handle_checkpoint_cli(args: &[String], root: &Path) -> i32 {
@@ -21776,8 +22166,9 @@ fn doctor_read_json(path: &Path, max_bytes: u64) -> std::result::Result<Option<V
         ));
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    std::fs::File::open(path)
+    session::open_regular_file(path)
         .map_err(|_| "state file is unreadable".to_string())?
+        .0
         .take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "state file is unreadable".to_string())?;
@@ -21792,9 +22183,8 @@ fn doctor_read_json(path: &Path, max_bytes: u64) -> std::result::Result<Option<V
 }
 
 fn doctor_latest_session_path(root: &Path) -> std::result::Result<PathBuf, String> {
-    const SESSION_ENTRY_LIMIT: usize = 256;
     let sessions_dir = session::latest_sessions_dir(root);
-    let legacy = session::project_latest_session_path(root);
+    let legacy = sessions_dir.join(format!("{LATEST_SESSION_NAME}.jsonl"));
     match std::fs::symlink_metadata(&sessions_dir) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err("latest-session directory is a symlink".to_string());
@@ -21823,15 +22213,8 @@ fn doctor_latest_session_path(root: &Path) -> std::result::Result<PathBuf, Strin
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(legacy),
         Err(_) => return Err("latest-session directory is unreadable".to_string()),
     };
-    let mut inspected = 0usize;
     for entry in entries {
         let entry = entry.map_err(|_| "latest-session directory is unreadable".to_string())?;
-        inspected += 1;
-        if inspected > SESSION_ENTRY_LIMIT {
-            return Err(format!(
-                "latest-session directory exceeds the {SESSION_ENTRY_LIMIT}-entry inspection bound"
-            ));
-        }
         let file_type = entry
             .file_type()
             .map_err(|_| "latest-session entry metadata is unreadable".to_string())?;
@@ -21853,15 +22236,7 @@ fn doctor_latest_session_path(root: &Path) -> std::result::Result<PathBuf, Strin
         if !metadata.is_file() {
             continue;
         }
-        let Some(modified) = metadata.modified().ok() else {
-            continue;
-        };
-        if newest
-            .as_ref()
-            .is_none_or(|(current, _)| modified >= *current)
-        {
-            newest = Some((modified, path));
-        }
+        session::consider_latest_session(&mut newest, &path, metadata.modified().ok());
     }
     Ok(newest.map(|(_, path)| path).unwrap_or(legacy))
 }
@@ -21897,12 +22272,12 @@ fn doctor_latest_session(root: &Path, findings: &mut Vec<DoctorFinding>) -> Opti
         return Some(path);
     }
     let mut bytes = Vec::new();
-    let read = std::fs::File::open(&path).and_then(|file| {
+    let read = session::open_regular_file(&path).is_ok_and(|(file, _)| {
         file.take(HEADER_MAX_BYTES + 1)
             .read_to_end(&mut bytes)
-            .map(|_| ())
+            .is_ok()
     });
-    if read.is_err() {
+    if !read {
         findings.push(DoctorFinding::warn(
             "latest session",
             "header is unreadable",
@@ -22303,6 +22678,7 @@ fn doctor_report_with_overrides(
         ("awk", false),
         ("fzf", false),
         ("in2csv", false),
+        ("agy", false),
     ] {
         if binary_on_path(name) {
             findings.push(DoctorFinding::ok(format!("tool {name}"), "on PATH"));
@@ -23244,6 +23620,7 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
         }
         "reset" => {
             let n = agent.history.len();
+            let mut reset_failed = false;
             if agent.session_enabled {
                 let reset_result = if let Some(seat) = &agent.seat {
                     seats::remove_session_and_clear_if_matches(
@@ -23261,13 +23638,25 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
                 };
                 if let Err(error) = reset_result {
                     let _ = writeln!(w, "[err] could not reset session: {error:#}");
-                    return Some(true);
+                    reset_failed = true;
                 }
             }
-            agent.invalidate_background("clear");
-            agent.history.clear();
-            agent.clear_pending_login();
-            let _ = writeln!(w, "cleared {n} messages");
+            if !reset_failed {
+                agent.invalidate_background("clear");
+                agent.reset_agy_session();
+                agent.history.clear();
+                agent.work_ledger = WorkLedger::default();
+                agent.last_request_usage = Usage::default();
+                if let Ok(mut cache) = agent.read_cache.lock() {
+                    cache.clear();
+                }
+                agent.clear_pending_login();
+                agent.sink.emit(AgentEvent::HistoryContextUpdated {
+                    chars: 0,
+                    tokens: Some(0),
+                });
+                let _ = writeln!(w, "cleared {n} messages");
+            }
         }
         "tools" => {
             if matches!(
@@ -23669,6 +24058,10 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
                 let provider = bits.next();
                 let key = bits.next().map(str::trim).filter(|s| !s.is_empty());
                 match login_provider(provider, key, false).map(|login| {
+                    if login.cancelled {
+                        agent.clear_pending_login();
+                        return login.message;
+                    }
                     let awaiting = login.awaiting_credentials;
                     let provider_id = login.provider_id.clone();
                     if awaiting {
@@ -23683,7 +24076,6 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
                                     agent.provider_status_line()
                                 )
                             } else {
-                                let _ = cancel_pending_oauth_login();
                                 agent.clear_pending_login();
                                 format!(
                                     "{}\nactive -> {}",
@@ -23704,6 +24096,7 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
                     }
                 }) {
                     Ok(msg) => {
+                        agent.emit_runtime_provider_state();
                         let _ = writeln!(w, "{msg}");
                     }
                     Err(e) => {
@@ -23722,6 +24115,7 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
                 let _ = agent.reload_provider(None, false);
             }) {
                 Ok(msg) => {
+                    agent.emit_runtime_provider_state();
                     let _ = writeln!(w, "{msg}");
                     let _ = writeln!(w, "runtime: {}", agent.provider_status_line());
                 }
@@ -23737,7 +24131,7 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
             let mut changed = false;
             let raw = arg.to_ascii_lowercase();
             let next_effort = match raw.as_str() {
-                "" | "status" => None,
+                "" | "status" => Some(agent.thinking_effort()),
                 "next" | "+" => {
                     changed = true;
                     Some(agent.cycle_thinking_effort(1))
@@ -24081,6 +24475,18 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
                     agent.sink.emit(AgentEvent::ThinkingEffortChanged {
                         effort: agent.thinking_effort(),
                     });
+                    agent.sink.emit(AgentEvent::ReasoningModeChanged {
+                        mode: agent.reasoning_mode(),
+                    });
+                    agent.sink.emit(AgentEvent::UsageUpdate {
+                        turn: Usage::default(),
+                        session: agent.session_usage,
+                    });
+                    agent.emit_runtime_provider_state();
+                    agent.sink.emit(AgentEvent::HistoryContextUpdated {
+                        chars: agent.history_chars(),
+                        tokens: Some(agent.estimated_context_tokens_from_history()),
+                    });
                 }
                 Err(e) => {
                     let _ = writeln!(w, "[err] {e:#}");
@@ -24220,116 +24626,22 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
             );
         }
         "undo" => {
-            let mut parts = arg.splitn(2, char::is_whitespace);
-            let first = parts.next().unwrap_or("");
-            let second = parts.next().unwrap_or("").trim();
-            if first == "--list" || first == "list" {
-                match git_checkpoints::list_checkpoints(&agent.sandbox_root, 10) {
-                    Ok(cps) if cps.is_empty() => {
-                        let _ = writeln!(w, "no checkpoints");
+            let fields = arg.split_whitespace().collect::<Vec<_>>();
+            if let Some(action) = parse_undo_action(&fields, false) {
+                match run_undo_action(&agent.sandbox_root, action, 10) {
+                    Ok(message) => {
+                        let _ = writeln!(w, "{}", git_checkpoints::redact_undo_output(&message));
                     }
-                    Ok(cps) => {
-                        for cp in &cps {
-                            let _ = writeln!(
-                                w,
-                                "{}  {}  {}",
-                                cp.id,
-                                cp.tool_name,
-                                cp.paths_hint.join(",")
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        let _ = writeln!(w, "error: {e}");
-                    }
-                }
-            } else if first == "--repair" || first == "repair" {
-                match git_checkpoints::repair(&agent.sandbox_root) {
-                    Ok(msg) => {
-                        let _ = writeln!(w, "{msg}");
-                    }
-                    Err(e) => {
-                        let _ = writeln!(w, "error: {e}");
-                    }
-                }
-            } else if first == "--prune" || first == "prune" {
-                match git_checkpoints::prune(&agent.sandbox_root, None, None) {
-                    Ok(msg) => {
-                        let _ = writeln!(w, "{msg}");
-                    }
-                    Err(e) => {
-                        let _ = writeln!(w, "error: {e}");
-                    }
-                }
-            } else if first == "--apply" {
-                match git_checkpoints::latest_checkpoint(&agent.sandbox_root) {
-                    Ok(Some(cp)) => {
-                        match git_checkpoints::restore_worktree(
-                            &agent.sandbox_root,
-                            &cp,
-                            git_checkpoints::RestoreMode::Worktree,
-                        ) {
-                            Ok(msg) => {
-                                let _ = writeln!(w, "{msg}");
-                            }
-                            Err(e) => {
-                                let _ = writeln!(w, "error: {e}");
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        let _ = writeln!(w, "no checkpoints");
-                    }
-                    Err(e) => {
-                        let _ = writeln!(w, "error: {e}");
-                    }
-                }
-            } else if !first.is_empty() && first != "--preview" {
-                // Specific checkpoint id
-                let apply = second == "--apply";
-                match git_checkpoints::find_checkpoint(&agent.sandbox_root, first) {
-                    Ok(Some(cp)) => {
-                        let mode = if apply {
-                            git_checkpoints::RestoreMode::Worktree
-                        } else {
-                            git_checkpoints::RestoreMode::Preview
-                        };
-                        match git_checkpoints::restore_worktree(&agent.sandbox_root, &cp, mode) {
-                            Ok(msg) => {
-                                let _ = writeln!(w, "{msg}");
-                            }
-                            Err(e) => {
-                                let _ = writeln!(w, "error: {e}");
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        let _ = writeln!(w, "checkpoint not found: {first}");
-                    }
-                    Err(e) => {
-                        let _ = writeln!(w, "error: {e}");
+                    Err(error) => {
+                        let _ =
+                            writeln!(w, "error: {}", git_checkpoints::redact_undo_output(&error));
                     }
                 }
             } else {
-                // Default: preview latest
-                match git_checkpoints::latest_checkpoint(&agent.sandbox_root) {
-                    Ok(Some(cp)) => {
-                        match git_checkpoints::preview_restore(&agent.sandbox_root, &cp) {
-                            Ok(msg) => {
-                                let _ = writeln!(w, "{msg}");
-                            }
-                            Err(e) => {
-                                let _ = writeln!(w, "error: {e}");
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        let _ = writeln!(w, "no checkpoints");
-                    }
-                    Err(e) => {
-                        let _ = writeln!(w, "error: {e}");
-                    }
-                }
+                let _ = writeln!(
+                    w,
+                    "usage: /undo [--diff [id]|--preview [id]|--apply|<id> --apply|--list|--repair|--prune]"
+                );
             }
         }
         _ => {
@@ -25448,6 +25760,14 @@ pub(crate) fn parse_cli_options(argv: Vec<String>) -> Result<CliOptions> {
                     resume_selector = Some(value.to_string());
                 }
             }
+            _ if arg.starts_with("--input=") => {
+                let value = arg.trim_start_matches("--input=").trim();
+                if value.eq_ignore_ascii_case("ndjson") {
+                    ndjson = true;
+                } else {
+                    anyhow::bail!("invalid --input '{value}' (expected ndjson)");
+                }
+            }
             _ if arg.starts_with("--output=") => {
                 let value = arg.trim_start_matches("--output=");
                 output = OutputMode::parse(value).ok_or_else(|| {
@@ -25999,26 +26319,35 @@ fn main() -> Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(image::WORKER_ARG)) {
         std::process::exit(image::worker_main());
     }
-    agent_main()
+    let Some(opts) = sync_cli_dispatch()? else {
+        return Ok(());
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(agent_main(opts));
+    if let Some(exit) = result
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<tui::TerminalExit>())
+    {
+        exit_terminal_runtime(runtime, exit.0);
+    }
+    result
 }
 
-#[tokio::main]
-async fn agent_main() -> Result<()> {
+fn exit_terminal_runtime(runtime: tokio::runtime::Runtime, code: i32) -> ! {
+    // Give cancelled tasks time to drop their guards, without waiting forever
+    // for blocking work once the terminal has been restored.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    std::process::exit(code);
+}
+
+fn sync_cli_dispatch() -> Result<Option<CliOptions>> {
     load_user_dotenv();
     fixup_path();
 
-    let default_panic = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore_terminal_if_tui();
-        release_registered_locks();
-        if panic_info_is_broken_pipe(info) {
-            std::process::exit(0);
-        }
-        if let Some(id) = write_crash_snapshot(info) {
-            eprintln!("{}", crash_snapshot_notice(&id));
-        }
-        default_panic(info);
-    }));
+    install_panic_hook();
 
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().is_some_and(|arg| arg == "hook-memo") {
@@ -26036,11 +26365,11 @@ async fn agent_main() -> Result<()> {
         {
             io::stdout().write_all(&value)?;
         }
-        return Ok(());
+        return Ok(None);
     }
     if argv.iter().any(|a| a == "-V" || a == "--version") {
         println!("dext {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+        return Ok(None);
     }
     if argv.first().is_some_and(|a| a == "pack" || a == "packs") {
         let root = std::env::current_dir()
@@ -26075,7 +26404,7 @@ async fn agent_main() -> Result<()> {
                 } else {
                     println!("{}", packs::render_pack_listing_opts(&root, verbose));
                 }
-                return Ok(());
+                return Ok(None);
             }
             "inspect" | "info" | "show" => {
                 let Some(selector) = argv.get(sub_idx + 1) else {
@@ -26084,7 +26413,7 @@ async fn agent_main() -> Result<()> {
                     std::process::exit(2);
                 };
                 println!("{}", packs::render_pack_inspect(&root, selector)?);
-                return Ok(());
+                return Ok(None);
             }
             "create" | "new" => {
                 let Some(selector) = argv.get(sub_idx + 1) else {
@@ -26096,7 +26425,7 @@ async fn agent_main() -> Result<()> {
                 let path = packs::create_pack_from(&root, selector, project, source.as_deref())?;
                 println!("created pack: {}", path.display());
                 println!("next: edit {}/PACK.md", path.display());
-                return Ok(());
+                return Ok(None);
             }
             "run" | "use" | "start" => {
                 if argv.len() < sub_idx + 3 {
@@ -26131,7 +26460,7 @@ async fn agent_main() -> Result<()> {
             "{}",
             shelves::render_registry_listing(&shelves::ShelfRegistry::discover(&root))
         );
-        return Ok(());
+        return Ok(None);
     }
 
     if let Some(code) = handle_auth_cli(&argv)? {
@@ -26249,15 +26578,17 @@ async fn agent_main() -> Result<()> {
         println!("       dext checkpoint repair  quarantine invalid checkpoint metadata safely");
         println!("       dext undo --list      list recent Dext checkpoints");
         println!("       dext undo --repair    quarantine an invalid checkpoint manifest");
-        println!("       dext undo --preview <id>  non-interactive preview");
-        println!("       dext undo --apply <id>   non-interactive apply");
+        println!("       dext undo --preview [id]  read-only checkpoint diffstat");
+        println!("       dext undo --diff [id]     expand the read-only unified diff");
+        println!("       dext undo --apply [id]  restore worktree paths without moving HEAD");
+        println!("       dext undo --reset-head [id]  reset HEAD, index, and tracked worktree");
         println!("       dext                  interactive REPL (or reads stdin if piped)");
         println!(
             "env:   DEXT_PROVIDER, DEXT_PROFILE, DEXT_MODEL, DEXT_MODEL_<PROVIDER>, DEXT_MODEL_FORCE=1, DEXT_BASE_URL, DEXT_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, CHATGPT_ACCESS_TOKEN, ZAI_API_KEY, ANTHROPIC_BASE_URL, OPENAI_BASE_URL, DEXT_SYSTEM, DEXT_EXTERNAL_TIMEOUT_SECS, DEXT_BASH_TIMEOUT_SECS, DEXT_HOOK_TIMEOUT_SECS, DEXT_SESSIONS_DIR, DEXT_LOGS_DIR, DEXT_LOG_ARCHIVES (0-16 rotated archives of latest.log; default 0 keeps truncation-only), DEXT_APPROVAL=ask|auto-read|auto-write|never|always, DEXT_TRUST=1 as an alias for approval=always, DEXT_PRIVACY=0 to disable output redaction or DEXT_PRIVACY=strict to block sensitive-looking native read paths, DEXT_INHERIT_TOOL_CREDENTIALS=1 to explicitly pass provider API credentials to tool subprocesses, DEXT_NO_TUI=1, DEXT_THINKING_EFFORT=off|minimal|low|medium|high|xhigh|max, DEXT_REASONING_MODE=standard|pro, DEXT_CONTEXT_MODE=standard|frugal, DEXT_BACKGROUND_COMPACT=0|1 (startup default; default 1, saved session and CLI override it), DEXT_TOOLSET=default|full, DEXT_TOOL_PROFILE=lean|full, DEXT_MUTATION_PREVIEW=off|simple|git, DEXT_BUDGET_CAP, DEXT_SANDBOX_PROFILE, DEXT_SHELVES_DIR"
         );
-        return Ok(());
+        return Ok(None);
     }
-    let opts = parse_cli_options(argv.clone())?;
+    let opts = parse_cli_options(argv)?;
     if opts.fork_to.is_some() {
         let result = keep_session_fork(&opts)?;
         if opts.output.is_json() {
@@ -26270,8 +26601,12 @@ async fn agent_main() -> Result<()> {
                 result["at"]
             );
         }
-        return Ok(());
+        return Ok(None);
     }
+    Ok(Some(opts))
+}
+
+async fn agent_main(opts: CliOptions) -> Result<()> {
     let sandbox_profile =
         resolve_sandbox_profile_from_env(opts.sandbox_profile).map_err(anyhow::Error::msg)?;
     if opts.eval {
@@ -26301,7 +26636,7 @@ async fn agent_main() -> Result<()> {
     let one_shot_task = read_one_shot_task(&opts, &mut io::stdin())?;
     // Handed to the ndjson stdin reader once the loop starts (ndjson only).
     let mut permission_tx: Option<std::sync::mpsc::SyncSender<PermissionReply>> = None;
-    let mut ui_tx: Option<std::sync::mpsc::SyncSender<UiReply>> = None;
+    let mut ui_tx: Option<tokio::sync::mpsc::Sender<UiReply>> = None;
     let mut ndjson_permissions_ready = None;
     let mut ndjson_ui_ready = None;
     let mut ndjson_ui_capabilities = None;
@@ -26366,7 +26701,7 @@ async fn agent_main() -> Result<()> {
             ndjson_permissions_ready = Some(bridge.ready.clone());
             sink = sink.with_permission_bridge(bridge);
             permission_tx = Some(tx);
-            let (tx, rx) = std::sync::mpsc::sync_channel::<UiReply>(1);
+            let (tx, rx) = tokio::sync::mpsc::channel::<UiReply>(1);
             let bridge = UiBridge::new(rx, agent.interrupt.clone());
             bridge.ready.store(false, Ordering::SeqCst);
             ndjson_ui_ready = Some(bridge.ready.clone());
@@ -26513,15 +26848,16 @@ async fn agent_main() -> Result<()> {
     }
 
     if will_use_tui {
-        let result = tui::run(agent, one_shot_task).await;
-        release_registered_locks();
-        return result;
+        // Agent locks are owned by the task. Do not unlink a lock while a
+        // cancelled task is still unwinding; dead-PID locks are reclaimable.
+        return Err(tui::run(agent, one_shot_task).await.into());
     }
 
     let interrupt = agent.interrupt.clone();
     tokio::spawn(async move {
         loop {
             if tokio::signal::ctrl_c().await.is_ok() {
+                provider::interrupt_active_oauth_login();
                 if interrupt.swap(true, Ordering::SeqCst) {
                     eprintln!("\n[^C again — exiting]");
                     release_registered_locks();
@@ -26781,11 +27117,13 @@ async fn agent_main() -> Result<()> {
         if let Some(parsed) = parse_compact_slash(&input) {
             match parsed {
                 Ok(CompactSlash::RunNow) => {
+                    agent.interrupt.store(false, Ordering::SeqCst);
                     if let Err(e) = agent.compact().await {
                         agent
                             .sink
                             .emit(AgentEvent::Error(format!("[compact error] {e:#}")));
                     }
+                    agent.interrupt.store(false, Ordering::SeqCst);
                 }
                 Ok(CompactSlash::Status) => {
                     let current = agent.compact_threshold_chars();
@@ -26865,6 +27203,7 @@ async fn agent_main() -> Result<()> {
                         .emit(AgentEvent::Error(format!("[pack error] {e:#}")));
                 }
                 agent_busy_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                agent.interrupt.store(false, Ordering::SeqCst);
                 autosave_latest(&mut agent);
                 continue;
             }
@@ -26897,6 +27236,7 @@ async fn agent_main() -> Result<()> {
         agent_busy_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         let chat_result = agent.chat(input).await;
         agent_busy_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        agent.interrupt.store(false, Ordering::SeqCst);
 
         if let Err(e) = chat_result {
             agent

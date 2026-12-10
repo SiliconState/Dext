@@ -618,6 +618,9 @@ fn checked_dimensions(bytes: &[u8], format: ImageFormat) -> Result<(u32, u32), S
 }
 
 fn composite_neutral(image: DynamicImage) -> RgbImage {
+    if !image.color().has_alpha() {
+        return image.into_rgb8();
+    }
     let rgba = image.into_rgba8();
     let mut rgb = RgbImage::new(rgba.width(), rgba.height());
     for (x, y, pixel) in rgba.enumerate_pixels() {
@@ -768,10 +771,10 @@ pub(crate) fn validate_reference(reference: &ImageReference) -> Result<(), Strin
     Ok(())
 }
 
-pub(crate) fn prepare_if_unchanged(
+fn reopen_approved_source(
     reference: &ImageReference,
     interrupt: Option<&AtomicBool>,
-) -> Result<PreparedImage, String> {
+) -> Result<(PathBuf, Vec<u8>), String> {
     check_worker_interrupt(interrupt)?;
     validate_reference(reference)?;
     let path = PathBuf::from(&reference.path);
@@ -780,11 +783,77 @@ pub(crate) fn prepare_if_unchanged(
     if source_sha256 != reference.source_sha256 {
         return Err("source changed since read_image approval".to_string());
     }
+    check_worker_interrupt(interrupt)?;
+    Ok((path, bytes))
+}
+
+fn sanitize_approved_source(
+    reference: &ImageReference,
+    path: PathBuf,
+    bytes: Vec<u8>,
+    interrupt: Option<&AtomicBool>,
+) -> Result<PreparedImage, String> {
     let prepared = prepare_bytes(path, bytes, interrupt)?;
     if prepared.reference != *reference {
         return Err("sanitized image metadata changed since read_image approval".to_string());
     }
     Ok(prepared)
+}
+
+#[cfg(test)]
+fn prepare_if_unchanged(
+    reference: &ImageReference,
+    interrupt: Option<&AtomicBool>,
+) -> Result<PreparedImage, String> {
+    let (path, bytes) = reopen_approved_source(reference, interrupt)?;
+    sanitize_approved_source(reference, path, bytes, interrupt)
+}
+
+/// Stores only sanitized bytes, never a source file or a disclosure decision.
+#[derive(Default)]
+pub(crate) struct TurnImageCache {
+    entries: std::collections::VecDeque<(ImageReference, std::sync::Arc<[u8]>)>,
+    bytes: usize,
+}
+
+impl TurnImageCache {
+    pub(crate) fn approved_bytes(
+        cache: &std::sync::Mutex<Self>,
+        reference: &ImageReference,
+        interrupt: Option<&AtomicBool>,
+    ) -> Result<std::sync::Arc<[u8]>, String> {
+        // Even on a hit, validate the reference and hash a fresh, bounded
+        // read from the approved path (not merely its size or mtime).
+        let (path, source) = reopen_approved_source(reference, interrupt)?;
+        if let Ok(mut cache) = cache.lock()
+            && let Some(index) = cache.entries.iter().position(|(key, _)| key == reference)
+            && let Some(entry) = cache.entries.remove(index)
+        {
+            let bytes = entry.1.clone();
+            cache.entries.push_back(entry);
+            check_worker_interrupt(interrupt)?;
+            return Ok(bytes);
+        }
+        let prepared = sanitize_approved_source(reference, path, source, interrupt)?;
+        let bytes: std::sync::Arc<[u8]> = prepared.bytes.into();
+        if let Ok(mut cache) = cache.lock()
+            && !cache.entries.iter().any(|(key, _)| key == reference)
+        {
+            while cache.entries.len() >= TURN_IMAGE_CAP
+                || cache.bytes.saturating_add(bytes.len()) > TURN_ENCODED_BYTE_CAP
+            {
+                let Some((_, evicted)) = cache.entries.pop_front() else {
+                    break;
+                };
+                cache.bytes -= evicted.len();
+            }
+            if bytes.len() <= TURN_ENCODED_BYTE_CAP {
+                cache.bytes += bytes.len();
+                cache.entries.push_back((prepared.reference, bytes.clone()));
+            }
+        }
+        Ok(bytes)
+    }
 }
 
 pub(crate) fn workspace_path(root: &Path, input: &serde_json::Value) -> Result<PathBuf, String> {

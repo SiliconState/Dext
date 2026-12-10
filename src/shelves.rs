@@ -78,6 +78,12 @@ fn validate_id(raw: String, label: &str) -> Result<String> {
     if value.starts_with('/') || value.ends_with('/') || value.contains("//") {
         bail!("{label} id '{value}' has an empty segment");
     }
+    if value
+        .split('/')
+        .any(|segment| matches!(segment, "." | ".."))
+    {
+        bail!("{label} id '{value}' contains a dot path segment");
+    }
     let ok = value.bytes().all(|b| {
         b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'/' | b'.')
     });
@@ -466,7 +472,9 @@ impl ShelfRegistry {
                 continue;
             }
             let project_controlled = manifest.origin.scope == ShelfScope::Project;
-            let effects = shelf.on_signal(signal, frame).ok()?;
+            let Ok(effects) = shelf.on_signal(signal, frame) else {
+                continue;
+            };
             let blocked = effects.iter().any(Effect::stops_flow);
             items.extend(effects.into_iter().filter_map(|effect| {
                 let (priority, text) = match effect {
@@ -539,7 +547,15 @@ impl ShelfRegistry {
             {
                 continue;
             }
-            let effects = shelf.on_signal(&signal, frame).ok()?;
+            let effects = match shelf.on_signal(&signal, frame) {
+                Ok(effects) => effects,
+                Err(_) => {
+                    return Some(format!(
+                        "Shelf {} failed to evaluate the tool guard",
+                        manifest.id.as_str()
+                    ));
+                }
+            };
             if let Some(reason) = effects.into_iter().find_map(|effect| match effect {
                 Effect::Block { reason } => Some(reason),
                 _ => None,
@@ -1059,6 +1075,9 @@ mod tests {
             else {
                 return Ok(Vec::new());
             };
+            if input["guard_error"] == true {
+                bail!("guard unavailable");
+            }
             let command = input["command"].as_str().unwrap_or_default();
             if name == "bash" && command.contains("rm -rf") {
                 return Ok(vec![Effect::Block {
@@ -1202,6 +1221,26 @@ mod tests {
             )
             .unwrap();
         assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn rejects_dot_segments_and_denies_on_guard_error() {
+        for id in [".", "..", "shelf/../pack", "shelf/./pack"] {
+            assert!(ShelfId::new(id).is_err());
+            assert!(PackId::new(id).is_err());
+        }
+        let mut registry = ShelfRegistry::new();
+        registry.register(GuardShelf::new());
+        assert!(
+            registry
+                .tool_block_reason(
+                    &ShelfFrame::new("."),
+                    "bash",
+                    &json!({"guard_error": true}),
+                    true
+                )
+                .is_some_and(|reason| reason.contains("failed to evaluate"))
+        );
     }
 
     #[test]

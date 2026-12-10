@@ -220,6 +220,9 @@ impl ConPty {
             ("TMP", home.as_os_str()),
             ("NO_COLOR", OsStr::new("1")),
             ("TERM", OsStr::new("xterm-256color")),
+            ("DEXT_PROVIDER", OsStr::new("local")),
+            ("DEXT_BASE_URL", OsStr::new("http://127.0.0.1:1")),
+            ("DEXT_MODEL_FORCE", OsStr::new("1")),
         ]);
         Self::spawn_with(&executable, &command, sandbox, environment)
     }

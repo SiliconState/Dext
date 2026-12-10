@@ -1,3 +1,4 @@
+use crate::ui_bridge::contains_unsafe_runtime_control;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -7,11 +8,13 @@ use std::fs::OpenOptions;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::packs::PackInfo;
-use crate::{ExternalExecutionPolicy, SandboxProfile, execute_external_async_status};
+use crate::{
+    ExternalExecutionPolicy, LiveToolOutput, SandboxProfile, execute_external_with_progress,
+};
 
 pub(crate) const RUNTIME_MANIFEST_NAME: &str = "runtime.json";
 const RUNTIME_PROTOCOL_VERSION: u32 = 1;
@@ -73,6 +76,7 @@ pub(crate) struct ActiveRuntime {
     pub(crate) tools: Vec<RuntimeTool>,
     pub(crate) ui_protocol: Option<u32>,
     pub(crate) tool_protocol: Option<u32>,
+    pub(crate) progress_protocol: Option<u32>,
     pub(crate) promoted_tools: Vec<RuntimeTool>,
     pub(crate) manifest_sha256: String,
     pub(crate) state: Value,
@@ -93,12 +97,13 @@ pub(crate) struct RuntimeSnapshot {
     pub(crate) pending_continuations: Vec<(String, u64)>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum RuntimeEvent<'a> {
     Activate,
     Tool {
         name: &'a str,
         input: &'a Value,
+        live_output: Option<LiveToolOutput>,
     },
     Idle,
     UiResponse {
@@ -127,6 +132,8 @@ pub(crate) struct RuntimeContext<'a> {
     pub(crate) compacted: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) ui_methods: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) continuation_slots: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -173,6 +180,8 @@ struct RuntimeManifest {
     ui_protocol: Option<u32>,
     #[serde(default)]
     tool_protocol: Option<u32>,
+    #[serde(default)]
+    progress_protocol: Option<u32>,
     #[serde(default = "default_max_continuations")]
     max_continuations: u32,
 }
@@ -194,6 +203,8 @@ struct RuntimeRequest<'a> {
     input: Option<&'a Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ui: Option<RuntimeUiResponse<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress_protocol: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -475,6 +486,12 @@ fn validate_manifest(manifest: &RuntimeManifest, builtin_names: &HashSet<String>
     if manifest.tool_protocol.is_some_and(|version| version != 1) {
         bail!("unsupported pack runtime tool protocol; expected 1");
     }
+    if manifest
+        .progress_protocol
+        .is_some_and(|version| version != 1)
+    {
+        bail!("unsupported pack runtime progress protocol; expected 1");
+    }
     validate_tools(&manifest.tools, builtin_names)?;
     if manifest.max_continuations > RUNTIME_MAX_CONTINUATIONS {
         bail!("pack runtime max_continuations exceeds {RUNTIME_MAX_CONTINUATIONS}");
@@ -566,6 +583,7 @@ pub(crate) fn load(
             .collect(),
         ui_protocol: manifest.ui_protocol,
         tool_protocol: manifest.tool_protocol,
+        progress_protocol: manifest.progress_protocol,
         promoted_tools: Vec::new(),
         manifest_sha256: sha256_hex(&bytes),
         state: Value::Null,
@@ -575,6 +593,12 @@ pub(crate) fn load(
 }
 
 impl ActiveRuntime {
+    pub(crate) fn continuation_slots(&self, pending_count: usize) -> u32 {
+        self.max_continuations
+            .saturating_sub(self.continuations_used)
+            .min(RUNTIME_PENDING_CONTINUATION_LIMIT.saturating_sub(pending_count) as u32)
+    }
+
     pub(crate) fn approval_identity(&self) -> RuntimeApprovalIdentity {
         RuntimeApprovalIdentity {
             pack_name: self.pack_name.clone(),
@@ -758,11 +782,6 @@ pub(crate) fn validate_pending_continuations(prompts: &[(String, u64)]) -> Resul
     Ok(())
 }
 
-fn contains_unsafe_runtime_control(text: &str, multiline: bool) -> bool {
-    text.chars()
-        .any(|ch| ch.is_control() && !(multiline && matches!(ch, '\n' | '\t')))
-}
-
 fn validate_response(response: &RuntimeResponse) -> Result<()> {
     if response.version != RUNTIME_PROTOCOL_VERSION {
         bail!(
@@ -855,25 +874,37 @@ pub(crate) async fn invoke(
     interrupt: Arc<AtomicBool>,
     sandbox_profile: SandboxProfile,
 ) -> Result<RuntimeInvocation> {
+    if interrupt.load(Ordering::SeqCst) {
+        bail!("pack runtime interrupted before execution");
+    }
     validate_runtime_state(&runtime.state)?;
-    let executable_sha256 = sha256_regular_bounded(
-        &runtime.executable,
-        RUNTIME_EXECUTABLE_CAP,
-        "pack runtime executable",
-    )?;
+    let executable = runtime.executable.clone();
+    let executable_sha256 = tokio::task::spawn_blocking(move || {
+        sha256_regular_bounded(
+            &executable,
+            RUNTIME_EXECUTABLE_CAP,
+            "pack runtime executable",
+        )
+    })
+    .await
+    .context("hashing pack runtime executable")??;
     if executable_sha256 != runtime.executable_sha256 {
         bail!("pack runtime executable changed after activation; reactivate the pack to review it");
     }
-    let (event_name, tool, input, ui) = match event {
-        RuntimeEvent::Activate => ("activate", None, None, None),
-        RuntimeEvent::Tool { name, input } => {
+    let (event_name, tool, input, ui, live_output) = match event {
+        RuntimeEvent::Activate => ("activate", None, None, None, None),
+        RuntimeEvent::Tool {
+            name,
+            input,
+            live_output,
+        } => {
             let tool = runtime
                 .tool(name)
                 .with_context(|| format!("pack runtime does not declare tool {name}"))?;
             validate_tool_input(tool, input)?;
-            ("tool", Some(name), Some(input), None)
+            ("tool", Some(name), Some(input), None, live_output)
         }
-        RuntimeEvent::Idle => ("idle", None, None, None),
+        RuntimeEvent::Idle => ("idle", None, None, None, None),
         RuntimeEvent::UiResponse {
             request_id,
             method,
@@ -889,12 +920,14 @@ pub(crate) async fn invoke(
                     method,
                     response,
                 }),
+                None,
             )
         }
     };
     if runtime.ui_protocol != Some(1) {
         context.ui_methods.clear();
     }
+    let live_output = live_output.filter(|_| runtime.progress_protocol == Some(1));
     let request = RuntimeRequest {
         version: RUNTIME_PROTOCOL_VERSION,
         event: event_name,
@@ -906,18 +939,19 @@ pub(crate) async fn invoke(
         tool,
         input,
         ui,
+        progress_protocol: live_output.as_ref().map(|_| 1),
     };
     let request = serde_json::to_string(&request)?;
     if request.len() > RUNTIME_REQUEST_CAP {
         bail!("pack runtime request exceeds {RUNTIME_REQUEST_CAP} bytes");
     }
     let executable = runtime.executable.to_string_lossy().into_owned();
-    let (stdout, stderr, status) = execute_external_async_status(
+    let (stdout, stderr, status) = execute_external_with_progress(
         &executable,
         &runtime.args,
         Some(&request),
         root,
-        interrupt,
+        interrupt.clone(),
         ExternalExecutionPolicy {
             timeout: runtime.timeout,
             sandbox_profile,
@@ -925,9 +959,14 @@ pub(crate) async fn invoke(
             stdout_cap: RUNTIME_RESPONSE_CAP + 1,
             stderr_cap: 16 * 1024 + 1,
         },
+        live_output,
+        true,
     )
     .await
     .map_err(anyhow::Error::msg)?;
+    if interrupt.load(Ordering::SeqCst) {
+        bail!("pack runtime interrupted; inspect project state before retrying");
+    }
     if status != 0 {
         let stderr =
             crate::cap_bytes_with_hint(stderr, 16 * 1024, "pack runtime stderr truncated.");
@@ -1169,6 +1208,158 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn runtime_progress_is_live_bounded_and_stops_on_interrupt() {
+        use crate::events::AgentEvent;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::Ordering;
+
+        let dir = crate::main_tests::temp_test_dir("runtime-progress");
+        let helper = dir.join("runner");
+        std::fs::write(
+            &helper,
+            r#"#!/bin/sh
+request=$(cat)
+case "$request" in *'"progress_protocol":1'*) ;; *) exit 2 ;; esac
+[ ! -f started ] || exit 3
+: > started
+printf 'untrusted diagnostic\nDEXT_PRO' >&2
+printf 'GRESS benchmark\r\nDEXT_PROGRESS benchmark\n' >&2
+while [ ! -f release ]; do sleep 0.02; done
+printf 'DEXT_PROGRESS git\nDEXT_PROGRESS checks\nDEXT_PROGRESS saving\n' >&2
+printf '{"version":1,"content":"done"}\n'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = ActiveRuntime {
+            pack_name: "demo".into(),
+            pack_source: "test".into(),
+            executable_sha256: sha256_regular_bounded(&helper, RUNTIME_EXECUTABLE_CAP, "test")
+                .unwrap(),
+            executable: helper,
+            args: vec![],
+            timeout: Duration::from_secs(8),
+            tools: vec![RuntimeTool {
+                name: "demo_run".into(),
+                description: "Test progress".into(),
+                input_schema: json!({"type":"object"}),
+                risk: RuntimeRisk::Danger,
+            }],
+            ui_protocol: None,
+            tool_protocol: None,
+            progress_protocol: Some(1),
+            promoted_tools: vec![],
+            manifest_sha256: String::new(),
+            state: Value::Null,
+            max_continuations: 0,
+            continuations_used: 0,
+        };
+        assert_eq!(runtime.continuation_slots(0), 0);
+        let capacity = ActiveRuntime {
+            max_continuations: 200,
+            continuations_used: 198,
+            ..runtime.clone()
+        };
+        assert_eq!(capacity.continuation_slots(0), 2);
+        assert_eq!(capacity.continuation_slots(31), 1);
+        assert_eq!(capacity.continuation_slots(32), 0);
+        let input = json!({});
+        let halted = invoke(
+            &runtime,
+            RuntimeEvent::Tool {
+                name: "demo_run",
+                input: &input,
+                live_output: None,
+            },
+            &dir,
+            "session",
+            RuntimeContext {
+                turn_id: "turn",
+                iteration: 0,
+                history_messages: 0,
+                compacted: false,
+                ui_methods: vec![],
+                continuation_slots: None,
+            },
+            Arc::new(AtomicBool::new(true)),
+            SandboxProfile::DangerFullAccess,
+        )
+        .await
+        .unwrap_err();
+        assert!(halted.to_string().contains("interrupted before execution"));
+        assert!(!dir.join("started").exists());
+        for cancel in [false, true] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let interrupt = Arc::new(AtomicBool::new(false));
+            let live_output = LiveToolOutput {
+                call_id: "call".into(),
+                name: "demo_run".into(),
+                tx: Some(Arc::new(move |e| {
+                    let _ = tx.send(e);
+                })),
+            };
+            let invocation = invoke(
+                &runtime,
+                RuntimeEvent::Tool {
+                    name: "demo_run",
+                    input: &input,
+                    live_output: Some(live_output),
+                },
+                &dir,
+                "session",
+                RuntimeContext {
+                    turn_id: "turn",
+                    iteration: 0,
+                    history_messages: 0,
+                    compacted: false,
+                    ui_methods: vec![],
+                    continuation_slots: None,
+                },
+                interrupt.clone(),
+                SandboxProfile::DangerFullAccess,
+            );
+            let drive = async {
+                let first = tokio::time::timeout(Duration::from_secs(4), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    matches!(first, AgentEvent::ToolOutputDelta { call_id, stream, text, .. } if call_id == "call" && stream == "progress" && text.starts_with("Benchmark · "))
+                );
+                if cancel {
+                    interrupt.store(true, Ordering::SeqCst);
+                } else {
+                    std::fs::write(dir.join("release"), b"").unwrap();
+                }
+                let mut phases = Vec::new();
+                while let Some(event) = rx.recv().await {
+                    if let AgentEvent::ToolOutputDelta { text, .. } = event {
+                        phases.push(text.split_once(" · ").unwrap().0.to_owned());
+                    }
+                }
+                phases
+            };
+            let (result, phases) = tokio::join!(invocation, drive);
+            if cancel {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("interrupt") && error.contains("untrusted diagnostic"),
+                    "{error}"
+                );
+                assert!(!error.contains("DEXT_PROGRESS"), "{error}");
+                assert!(phases.is_empty());
+            } else {
+                assert_eq!(result.unwrap().content, "done");
+                assert_eq!(phases, ["Git", "Saving"]);
+                std::fs::remove_file(dir.join("release")).unwrap();
+                std::fs::remove_file(dir.join("started")).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn runtime_manifest_and_one_shot_protocol_round_trip() {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -1232,6 +1423,7 @@ mod tests {
                 history_messages: 0,
                 compacted: false,
                 ui_methods: Vec::new(),
+                continuation_slots: None,
             },
             Arc::new(AtomicBool::new(false)),
             SandboxProfile::ReadOnly,
@@ -1259,6 +1451,7 @@ mod tests {
                 history_messages: 0,
                 compacted: false,
                 ui_methods: Vec::new(),
+                continuation_slots: None,
             },
             Arc::new(AtomicBool::new(false)),
             SandboxProfile::ReadOnly,

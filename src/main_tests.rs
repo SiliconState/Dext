@@ -51,6 +51,32 @@ fn restore_env_var(name: &str, old_value: Option<std::ffi::OsString>) {
     }
 }
 
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl EnvGuard {
+    fn new(keys: &[&'static str]) -> Self {
+        let lock = env_lock();
+        Self {
+            saved: keys
+                .iter()
+                .map(|&key| (key, std::env::var_os(key)))
+                .collect(),
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, value) in self.saved.drain(..) {
+            restore_env_var(key, value);
+        }
+    }
+}
+
 struct PackEnvGuard {
     old_home: Option<std::ffi::OsString>,
     old_shelves: Option<std::ffi::OsString>,
@@ -88,7 +114,7 @@ fn write_user_pack(home: &Path, shelf: &str, name: &str, workflow: &str) -> Resu
     Ok(path)
 }
 
-struct RemoveDirOnDrop(PathBuf);
+pub(super) struct RemoveDirOnDrop(pub(super) PathBuf);
 
 impl Drop for RemoveDirOnDrop {
     fn drop(&mut self) {
@@ -96,7 +122,7 @@ impl Drop for RemoveDirOnDrop {
     }
 }
 
-fn temp_test_dir(label: &str) -> PathBuf {
+pub(super) fn temp_test_dir(label: &str) -> PathBuf {
     let unique = format!(
         "dext-{label}-{}-{}",
         std::process::id(),
@@ -211,14 +237,15 @@ fn test_agent(root: &Path) -> Agent {
         seat_summary: None,
         privacy: PrivacyPolicy::default(),
         git_credential: None,
-        checkpoint_cache: git_checkpoints::RepoRootCache::new(),
         checkpoint_blob_cache: git_checkpoints::UntrackedBlobCache::default(),
         checkpoint_partial_untracked_approved: false,
         checkpoint_ordinal: 0,
         prompt_scan_cache: Mutex::new(None),
         prompt_scan_epoch: 0,
         image_budget_this_turn: image::ImageBudget::default(),
+        turn_image_cache: Mutex::default(),
         last_checkpoint_signature: None,
+        agy_session: None,
     }
 }
 
@@ -247,12 +274,18 @@ impl EventSink for FixedUiSink {
         Choice::Once
     }
 
-    fn request_ui(&mut self, pack: &str, request: &UiRequest) -> UiResponse {
-        self.requests
-            .lock()
-            .unwrap()
-            .push((pack.to_string(), request.clone()));
-        self.response.clone()
+    fn request_ui<'a>(
+        &'a mut self,
+        pack: &'a str,
+        request: &'a UiRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UiResponse> + Send + 'a>> {
+        Box::pin(async move {
+            self.requests
+                .lock()
+                .unwrap()
+                .push((pack.to_string(), request.clone()));
+            self.response.clone()
+        })
     }
 
     fn ui_methods(&self) -> Vec<String> {
@@ -565,7 +598,7 @@ fn git_test_command(root: &Path) -> Command {
     command
 }
 
-fn git_ok(root: &Path, args: &[&str]) {
+pub(super) fn git_ok(root: &Path, args: &[&str]) {
     let output = git_test_command(root).args(args).output().expect("run git");
     assert!(
         output.status.success(),
@@ -651,11 +684,29 @@ fn git_checkpoint_non_git_is_noop() {
 
 #[test]
 fn git_checkpoint_env_routed_repo_without_marker_fails_loudly() {
-    let _guard = env_lock();
+    // Other checkpoint tests intentionally exercise ambient Git state without
+    // a lock; isolate this test's process-wide routing override.
+    const CHILD: &str = "DEXT_TEST_CHECKPOINT_GIT_DIR_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "main_tests::git_checkpoint_env_routed_repo_without_marker_fails_loudly",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        return;
+    }
+    let _guard = EnvGuard::new(&["GIT_DIR"]);
     let root = temp_test_dir("checkpoint-env-routed-no-marker");
     let routed = temp_test_dir("checkpoint-env-routed-target");
     git_ok(&routed, &["init", "-q"]);
-    let old_git_dir = std::env::var_os("GIT_DIR");
     unsafe {
         std::env::set_var("GIT_DIR", routed.join(".git"));
     }
@@ -665,7 +716,6 @@ fn git_checkpoint_env_routed_repo_without_marker_fails_loudly() {
     assert!(error.contains("GIT_DIR"), "{error}");
     assert!(error.contains("cannot safely identify"), "{error}");
 
-    restore_env_var("GIT_DIR", old_git_dir);
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(routed);
 }
@@ -838,6 +888,12 @@ fn git_checkpoint_unborn_head_blocks_existing_state_but_allows_new_file_targets(
         git_checkpoints::create_checkpoint(&root, "write_file", &["new-target.txt".to_string()], 4)
             .expect("new target has no prior state to preserve");
     assert!(new_target.is_none());
+    git_ok(&root, &["add", "created.txt"]);
+    std::fs::remove_file(root.join("created.txt")).unwrap();
+    let error =
+        git_checkpoints::create_checkpoint(&root, "write_file", &["created.txt".to_string()], 5)
+            .expect_err("a staged target is prior state even if missing from disk");
+    assert!(error.contains("no initial commit"), "{error}");
     assert!(!root.join(".dext/checkpoints/manifest.txt").exists());
 }
 
@@ -1021,18 +1077,26 @@ fn arbitrary_checkpoint_reports_non_utf8_untracked_recovery_gap() {
 }
 
 #[test]
-fn checkpoint_repo_cache_rechecks_after_git_init() {
-    let root = temp_test_dir("checkpoint-cache-late-git-init");
-    let mut cache = git_checkpoints::RepoRootCache::new();
-    assert!(cache.get(&root).expect("probe non-repository").is_none());
-
+fn checkpoint_repository_routing_rechecks_after_nested_init_and_removal() {
+    let root = temp_test_dir("checkpoint-routing-nested-init");
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    assert!(git_checkpoints::repo_root(&nested).unwrap().is_none());
     git_ok(&root, &["init", "-q"]);
-    let resolved = cache
-        .get(&root)
-        .expect("recheck after git init")
-        .expect("repository after git init");
-    assert_eq!(normalized_path_text(&resolved), normalized_path_text(&root));
-
+    assert_eq!(
+        git_checkpoints::repo_root(&nested).unwrap(),
+        Some(root.canonicalize().unwrap())
+    );
+    git_ok(&nested, &["init", "-q"]);
+    assert_eq!(
+        git_checkpoints::repo_root(&nested).unwrap(),
+        Some(nested.canonicalize().unwrap())
+    );
+    std::fs::remove_dir_all(nested.join(".git")).unwrap();
+    assert_eq!(
+        git_checkpoints::repo_root(&nested).unwrap(),
+        Some(root.canonicalize().unwrap())
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -2121,7 +2185,8 @@ fn internal_checkpoint_git_never_executes_repository_configured_helpers() -> Res
 
     let result = (|| -> Result<()> {
         std::fs::write(root.join("tracked.txt"), "checkpoint-state\n")?;
-        let summary = tui_git_summary(&root);
+        // Exercise the same hardened status path without the interactive latency budget.
+        let summary = git_summary_with_timeout(&root, Duration::from_secs(10));
         assert!(
             summary
                 .as_deref()
@@ -2192,6 +2257,26 @@ fn checkpoint_prune_creates_private_ignored_storage() {
     assert!(root.join(".dext/checkpoints/manifest.txt").is_file());
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn checkpoint_inventory_does_not_treat_rename_source_as_untracked() {
+    let root = temp_test_dir("checkpoint-rename-source");
+    git_ok(&root, &["init", "-q"]);
+    git_ok(&root, &["config", "user.email", "test@example.invalid"]);
+    git_ok(&root, &["config", "user.name", "Test"]);
+    std::fs::write(root.join("?? tracked.txt"), "base\n").unwrap();
+    git_ok(&root, &["add", "--", "?? tracked.txt"]);
+    git_ok(&root, &["commit", "-qm", "base"]);
+    git_ok(&root, &["mv", "--", "?? tracked.txt", "renamed.txt"]);
+    std::fs::write(root.join("real-untracked.txt"), "keep\n").unwrap();
+    let checkpoint = git_checkpoints::create_checkpoint(&root, "bash", &[], 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(checkpoint.untracked_snapshot, ["real-untracked.txt"]);
+    assert!(checkpoint.untracked_capture_warning.is_none());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -2511,6 +2596,10 @@ fn checkpoint_prune_skips_unsafe_blob_entries_without_stalling_retention() {
         .expect("create checkpoint")
         .expect("checkpoint exists");
     let blobs = root.join(".dext/checkpoints/blobs");
+    let stale_capture = blobs.join(".capture-00112233445566778899aabbccddeeff");
+    let unusual_capture = blobs.join(".capture-keep-this");
+    session::atomic_write_secret(&stale_capture, b"unpublished data").unwrap();
+    session::atomic_write_secret(&unusual_capture, b"retain unusual name").unwrap();
     let unsafe_entry = blobs.join("not-a-digest");
     std::fs::write(&unsafe_entry, "retain for inspection\n").expect("write unsafe blob entry");
     let unsafe_sidecar = root.join(".dext/checkpoints/stray_sidecar");
@@ -2519,7 +2608,7 @@ fn checkpoint_prune_skips_unsafe_blob_entries_without_stalling_retention() {
 
     let first = git_checkpoints::prune(&root, Some(0), None).expect("prune around unsafe blob");
     assert!(first.contains("pruned 1 checkpoint"), "{first}");
-    assert!(first.contains("1 orphan sidecar entry"), "{first}");
+    assert!(first.contains("2 orphan sidecar entries"), "{first}");
     assert!(
         first.contains("skip unsafe checkpoint blob entry"),
         "{first}"
@@ -2532,9 +2621,14 @@ fn checkpoint_prune_skips_unsafe_blob_entries_without_stalling_retention() {
         std::fs::read_dir(&blobs)
             .expect("read blob directory")
             .count(),
-        1,
-        "the unsafe entry should be the only retained blob artifact"
+        2,
+        "only unrecognized entries should be retained"
     );
+    assert!(
+        !stale_capture.exists(),
+        "orphaned capture temp should be reclaimed"
+    );
+    assert!(unusual_capture.exists());
     assert!(unsafe_entry.exists(), "unsafe entry must remain untouched");
     assert!(
         unsafe_sidecar.exists(),
@@ -5956,7 +6050,9 @@ async fn declared_pack_credentials_reach_direct_helper_but_not_arbitrary_bash() 
     let live = LiveToolOutput {
         call_id: "credential-helper".to_string(),
         name: "bash".to_string(),
-        tx: Some(live_tx),
+        tx: Some(Arc::new(move |event| {
+            let _ = live_tx.try_send(event);
+        })),
     };
     let guarded_helper = tool_policy::apply_bash_guardrails(
         "$DEXT_PACK_DIR/bin/credential-probe 'literal argument with spaces'",
@@ -7506,8 +7602,11 @@ async fn assert_provider_http_retry_contract_case(
     let server = std::thread::spawn(move || {
         let mut bodies = Vec::new();
         for request_index in 0..requests {
-            let mut stream = accept_test_connection(&listener, Duration::from_secs(5))
-                .expect("accept streaming request");
+            let mut stream = accept_test_connection(
+                &listener,
+                Duration::from_secs(if large_body { 30 } else { 5 }),
+            )
+            .expect("accept streaming request");
             let mut request = Vec::new();
             let mut buf = [0u8; 1024];
             let header_end = loop {
@@ -8279,7 +8378,6 @@ fn latest_session_roundtrip_restores_history_usage_and_sandbox() -> Result<()> {
             .files_changed
             .push("/tmp/scratch.py".to_string());
         saved.work_ledger.code_loop.note_mutation();
-        saved.work_ledger.code_loop.note_verification("focused");
         saved.work_ledger.verification.push(VerificationRecord {
             evidence_version: verification::EVIDENCE_VERSION,
             reusable: true,
@@ -8315,6 +8413,7 @@ fn latest_session_roundtrip_restores_history_usage_and_sandbox() -> Result<()> {
             cache_create: 3,
             cache_read: 5,
             cost_usd: None,
+            unpriced_cost_usd: 0.0,
         };
         saved.history = vec![
             Message {
@@ -9240,7 +9339,7 @@ fn ndjson_router_routes_by_type_and_busy_state() {
     let (runtime_control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let (steering_tx, mut steer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let (permission_tx, perm_rx) = std::sync::mpsc::sync_channel::<PermissionReply>(1);
-    let (ui_tx, ui_rx) = std::sync::mpsc::sync_channel::<UiReply>(1);
+    let (ui_tx, mut ui_rx) = tokio::sync::mpsc::channel::<UiReply>(1);
     let ch = NdjsonChannels {
         input_tx,
         runtime_control_tx,
@@ -9387,7 +9486,7 @@ fn ndjson_budget_bounds_busy_batches_and_releases_on_consumption() {
     agent.install_runtime_controls(control_rx, runtime_control_tx.clone());
     agent.install_steering(steer_rx, steering_tx.clone());
     let (permission_tx, _permission_rx) = std::sync::mpsc::sync_channel(8);
-    let (ui_tx, _ui_rx) = std::sync::mpsc::sync_channel(8);
+    let (ui_tx, _ui_rx) = tokio::sync::mpsc::channel(8);
     let ch = NdjsonChannels {
         input_tx,
         runtime_control_tx,
@@ -9954,7 +10053,7 @@ fn session_prune_does_not_follow_symlinked_session_directories() -> Result<()> {
 
 #[test]
 fn session_latest_prefers_newest_session_dir_but_supports_legacy_latest() -> Result<()> {
-    let _guard = env_lock();
+    let _guard = EnvGuard::new(&["DEXT_HOME", "DEXT_SESSIONS_DIR"]);
     let root = temp_test_dir("latest-session-selector");
     let dext_home = root.join("dext-home");
     unsafe {
@@ -9967,7 +10066,10 @@ fn session_latest_prefers_newest_session_dir_but_supports_legacy_latest() -> Res
         atomic_write_bytes(&legacy, b"{}\n")?;
         assert_eq!(latest_session_path(&root), legacy);
         let session_latest = session_latest_session_path(&root, "newer-session");
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::File::options()
+            .write(true)
+            .open(&legacy)?
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))?;
         atomic_write_bytes(&session_latest, b"{}\n")?;
         assert_eq!(latest_session_path(&root), session_latest);
         let listing = render_session_listing(&root);
@@ -9979,10 +10081,6 @@ fn session_latest_prefers_newest_session_dir_but_supports_legacy_latest() -> Res
         assert!(listing.contains("Latest"), "{listing}");
         Ok(())
     })();
-    unsafe {
-        std::env::remove_var("DEXT_HOME");
-        std::env::remove_var("DEXT_SESSIONS_DIR");
-    }
     let _ = std::fs::remove_dir_all(&root);
     result
 }
@@ -10243,29 +10341,28 @@ fn background_test_candidate(agent: &mut Agent) -> tokio::sync::oneshot::Sender<
     let (_, preserved) = agent.split_compaction_inputs(&agent.history[..split]);
     let (tx, rx) = tokio::sync::oneshot::channel();
     agent.background.job = Some(compaction::BackgroundJob {
-        worker: compaction::SummaryWorker {
-            task: tokio::spawn(async move { Ok(rx.await?) }),
-            cancel: Arc::new(AtomicBool::new(false)),
-            accounting: Arc::new(Mutex::new(compaction::SummaryAccounting {
+        worker: compaction::SummaryWorker::fixture(
+            async move { Ok(rx.await?) },
+            compaction::SummaryAccounting {
                 usage: Usage {
                     input: 11,
                     output: 7,
                     ..Default::default()
                 },
                 ..Default::default()
-            })),
-            started: std::time::Instant::now(),
-        },
+            },
+        ),
         id: "test-job".into(),
         session: agent.session_id.clone(),
         turn: "test-turn".into(),
         history_epoch: agent.background.history_epoch,
         config_epoch: agent.background.config_epoch,
         config_digest: agent.background_config_digest(),
-        prefix_digest: tool_journal::input_sha256(&json!(&agent.history[..split])).unwrap(),
+        prefix_digest: compaction::prefix_digest(&agent.history[..split]).unwrap(),
         split,
         preserved,
         before_chars: agent.history_chars(),
+        terminal_emitted: false,
     });
     tx
 }
@@ -10713,6 +10810,8 @@ async fn background_compaction_policy_changes_cancel_and_account_once() -> Resul
     let root = temp_test_dir("background-policy");
     for policy in ["approval", "sandbox", "budget"] {
         let mut agent = test_agent(&root);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        agent.set_sink(Box::new(ChannelSink { tx: event_tx }));
         background_test_history(&mut agent);
         let tx = background_test_candidate(&mut agent);
         let expected = serde_json::to_value(&agent.history)?;
@@ -10733,8 +10832,7 @@ async fn background_compaction_policy_changes_cancel_and_account_once() -> Resul
                 .as_ref()
                 .unwrap()
                 .worker
-                .cancel
-                .load(Ordering::SeqCst)
+                .cancellation_requested()
         );
         assert_eq!(agent.session_usage.input, 0);
         assert_eq!(agent.session_usage.output, 0);
@@ -10758,6 +10856,8 @@ async fn background_compaction_policy_changes_cancel_and_account_once() -> Resul
         assert_eq!(serde_json::to_value(&agent.history)?, expected);
         assert_eq!(agent.session_usage.input, 16);
         assert_eq!(agent.session_usage.output, 10);
+        let terminal = drain_events(&mut event_rx).into_iter().filter(|event| matches!(event, AgentEvent::BackgroundCompaction { phase, .. } if matches!(phase.as_str(), "cancelled" | "discarded"))).count();
+        assert_eq!(terminal, 1, "{policy}");
     }
     let _ = std::fs::remove_dir_all(root);
     Ok(())
@@ -10851,6 +10951,66 @@ async fn background_compaction_rejected_load_does_not_retire_live_job() -> Resul
     agent.background_wakeup().await;
     assert!(agent.service_background(false).await);
     assert_eq!(agent.session_usage.input, 11);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn resume_locked_cross_project_session_keeps_current_workspace_and_job() -> Result<()> {
+    let _guard = env_lock();
+    let root = temp_test_dir("resume-locked-project").canonicalize()?;
+    let _cleanup = RemoveDirOnDrop(root.clone());
+    let state = root.join("state");
+    let prior = root.join("prior");
+    let target = root.join("target");
+    for dir in [&state, &prior, &target] {
+        std::fs::create_dir(dir)?;
+    }
+    let _state_env = PackEnvGuard::new(&state);
+    let mut current = test_agent(&prior);
+    current.state_lock = Some(Arc::new(SessionStateLock::acquire(
+        &prior,
+        &current.session_id,
+    )?));
+    background_test_history(&mut current);
+    let _summary = background_test_candidate(&mut current);
+    let current_id = current.session_id.clone();
+    let current_path = current.latest_session_path.clone();
+    let current_lock = current.state_lock.as_ref().unwrap().path.clone();
+    let history = serde_json::to_value(&current.history)?;
+    let epochs = (
+        current.background.history_epoch,
+        current.background.config_epoch,
+    );
+
+    let saved = test_agent(&target);
+    let lock = SessionStateLock::acquire(&target, &saved.session_id)?;
+    let source = saved.save_latest_session()?;
+    let error = current.load_session_from_path(&source).unwrap_err();
+    assert!(format!("{error:#}").contains("already open"));
+    assert_eq!(current.sandbox_root, prior);
+    assert_eq!(current.session_id, current_id);
+    assert_eq!(current.latest_session_path, current_path);
+    assert_eq!(current.state_lock.as_ref().unwrap().path, current_lock);
+    assert!(current_lock.exists());
+    assert!(!session_state_lock_path(&target, &current_id).exists());
+    assert_eq!(serde_json::to_value(&current.history)?, history);
+    assert!(current.background.job.is_some());
+    assert_eq!(
+        (
+            current.background.history_epoch,
+            current.background.config_epoch
+        ),
+        epochs
+    );
+    assert_eq!(current.session_usage.input, 0);
+
+    drop(lock);
+    current.load_session_from_path(&source)?;
+    assert_eq!(current.sandbox_root, target);
+    assert_eq!(current.session_id, saved.session_id);
+    assert_eq!(current.latest_session_path, source);
+    assert!(!current_lock.exists());
+    assert_eq!(read_session_jsonl(&current_path)?.0.usage.input, 11);
     Ok(())
 }
 
@@ -12155,6 +12315,101 @@ fn later_tool_in_round_checkpoints_state_from_earlier_mutation() {
 }
 
 #[test]
+fn agy_prompt_preserves_all_pending_user_messages_without_replaying_synced_history() {
+    let root = temp_test_dir("agy-prompt-tail");
+    let _cleanup = RemoveDirOnDrop(root.clone());
+    let mut agent = test_agent(&root);
+    for (role, text) in [
+        ("user", "prior request"),
+        ("assistant", "prior answer"),
+        ("user", "latest request"),
+        ("user", "hook context"),
+        ("user", "queued instruction"),
+    ] {
+        agent.history.push(Message {
+            role: role.into(),
+            content: vec![Block::Text { text: text.into() }],
+        });
+    }
+    let warm = agent.build_agy_prompt_text("runtime context", Some(2));
+    assert!(!warm.contains("prior request"));
+    for text in [
+        "latest request",
+        "hook context",
+        "queued instruction",
+        "runtime context",
+    ] {
+        assert!(warm.contains(text), "{warm}");
+        assert!(
+            agent
+                .build_agy_prompt_text("runtime context", None)
+                .contains(text)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn session_lock_rejects_symlinked_state_directory_without_touching_target() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let _guard = env_lock();
+    let root = temp_test_dir("session-lock-symlink");
+    let _cleanup = RemoveDirOnDrop(root.clone());
+    let _env = PackEnvGuard::new(&root.join("state"));
+    let outside = root.join("outside");
+    std::fs::create_dir(&outside)?;
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755))?;
+    let path = session::session_state_dir(&root, "linked");
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    symlink(&outside, path)?;
+    assert!(SessionStateLock::acquire(&root, "linked").is_err());
+    assert_eq!(
+        std::fs::metadata(&outside)?.permissions().mode() & 0o777,
+        0o755
+    );
+    assert!(std::fs::read_dir(outside)?.next().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_file_edits_are_prepared_at_dispatch_and_undo_restores_intermediate_bytes() {
+    let root = temp_test_dir("same-file-round");
+    let _cleanup = RemoveDirOnDrop(root.clone());
+    git_ok(&root, &["init", "-q"]);
+    git_ok(&root, &["config", "user.email", "test@example.invalid"]);
+    git_ok(&root, &["config", "user.name", "Test"]);
+    std::fs::write(root.join("note.txt"), "initial\n").unwrap();
+    git_ok(&root, &["add", "note.txt"]);
+    git_ok(&root, &["commit", "-qm", "base"]);
+    let mut agent = test_agent(&root);
+    agent.session_enabled = false;
+    agent.set_approval_profile(ApprovalProfile::Always);
+    agent.set_sandbox_profile(SandboxProfile::DangerFullAccess);
+    let mut state = orchestrator::TurnRuntimeState::new();
+    agent.execute_tool_round(ToolRoundContext {
+        tool_calls: vec![
+            ("first".into(), "edit_file".into(), json!({"path":"note.txt","old_string":"initial","new_string":"middle"})),
+            ("second".into(), "multi_edit".into(), json!({"path":"./note.txt","edits":[{"old_string":"middle","new_string":"final"}]})),
+        ],
+        iterations: 1, turn_id: "same-file".into(), objective_apply_fixes_allowed: true,
+        turn_state: &mut state, denied_signatures: HashSet::new(), hooks_approval_decided: true, hooks_approved: false,
+    }).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("note.txt")).unwrap(),
+        "final\n"
+    );
+    assert_eq!(agent.work_ledger.code_loop.mutation_sequence, 2);
+    let latest = git_checkpoints::latest_checkpoint(&root).unwrap().unwrap();
+    assert_eq!(latest.tool_name, "multi_edit");
+    git_checkpoints::restore_worktree(&root, &latest, git_checkpoints::RestoreMode::Worktree)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("note.txt")).unwrap(),
+        "middle\n"
+    );
+}
+
+#[test]
 fn recall_native_writes_enforce_exact_four_kib_cap() {
     let root = temp_test_dir("recall-write-cap");
     let mut agent = test_agent(&root);
@@ -13400,6 +13655,43 @@ fn privacy_env_defaults_to_redaction_and_requires_explicit_strict_paths() {
 
     restore_env_var("DEXT_PRIVACY", old_privacy);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tool_output_redacts_standalone_tokens_url_userinfo_and_truncated_quotes() {
+    let token = ["ghp_", "SampleSyntheticValue"].concat();
+    let output = format!(
+        "( {token} ) https://sample:fake-pass@example.invalid/path\npassword=\"three truncated words\npublic output"
+    );
+    let result = privacy::redact_sensitive_text(&output);
+    for hidden in [token.as_str(), "sample:fake-pass", "three truncated words"] {
+        assert!(!result.text.contains(hidden));
+    }
+    assert!(result.text.contains("@example.invalid/path"));
+    assert!(result.text.ends_with("public output"));
+}
+
+#[cfg(unix)]
+#[test]
+fn session_discovery_and_read_reject_symlinks() -> Result<()> {
+    let root = temp_test_dir("session-symlink-refusal");
+    let target = root.join(format!("{}.jsonl", "a".repeat(230)));
+    let link = root.join("latest.jsonl");
+    session::atomic_write_bytes(&target, b"{}\n")?;
+    std::os::unix::fs::symlink(&target, &link)?;
+    assert!(session::session_file_modified(&target).is_some());
+    assert!(session::session_file_modified(&link).is_none());
+    assert!(session::open_session_file(&link).is_err());
+    assert!(session::read_regular_file_bytes_with_limit(&link, 64, None, "test file").is_err());
+    let fifo_path = root.join("session.fifo");
+    use std::os::unix::ffi::OsStrExt as _;
+    let fifo = std::ffi::CString::new(fifo_path.as_os_str().as_bytes())?;
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert!(
+        session::read_regular_file_bytes_with_limit(&fifo_path, 64, None, "test file").is_err()
+    );
+    std::fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
@@ -15390,6 +15682,41 @@ async fn external_runner_bounds_stdin_backpressure() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn external_runtime_refuses_lossy_or_truncated_stdout() {
+    let root = temp_test_dir("runtime-strict-stdout");
+    for (script, cap, expected) in [
+        (r#"printf '{"content":"\377"}'"#, 4096, "not UTF-8"),
+        (
+            r#"printf '{"content":"bounded"}'"#,
+            8,
+            "exceeds its capture limit",
+        ),
+    ] {
+        let error = execute_external_with_progress(
+            "/bin/sh",
+            &["-c".into(), script.into()],
+            None,
+            &root,
+            Arc::new(AtomicBool::new(false)),
+            ExternalExecutionPolicy {
+                timeout: std::time::Duration::from_secs(5),
+                sandbox_profile: SandboxProfile::DangerFullAccess,
+                allow_tool_credentials: false,
+                stdout_cap: cap,
+                stderr_cap: 1024,
+            },
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn external_runner_honors_interrupts() {
     let root = temp_test_dir("external-interrupt");
@@ -15709,6 +16036,24 @@ fn doctor_reports_bounded_latest_state_without_executing_auth_references() -> Re
     restore_env_var("DEXT_SANDBOX_PROFILE", old_sandbox);
     let _ = std::fs::remove_dir_all(&root);
     result
+}
+
+#[test]
+fn doctor_finds_latest_in_a_large_session_directory() -> Result<()> {
+    let _guard = EnvGuard::new(&["DEXT_SESSIONS_DIR"]);
+    let root = temp_test_dir("doctor-large-session-dir");
+    let sessions = root.join("sessions");
+    unsafe { std::env::set_var("DEXT_SESSIONS_DIR", &sessions) };
+    std::fs::create_dir_all(&sessions)?;
+    for n in 0..300 {
+        std::fs::write(sessions.join(format!("entry-{n:03}")), "")?;
+    }
+    let latest = session_latest_session_path(&root, "current");
+    atomic_write_bytes(&latest, b"{}\n")?;
+    assert_eq!(doctor_latest_session_path(&root).unwrap(), latest);
+    assert!(render_session_listing(&root).contains("current"));
+    std::fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
@@ -16286,7 +16631,9 @@ async fn bash_runner_emits_live_output_deltas() {
     let live = LiveToolOutput {
         call_id: "call_live".to_string(),
         name: "bash".to_string(),
-        tx: Some(tx),
+        tx: Some(Arc::new(move |event| {
+            let _ = tx.try_send(event);
+        })),
     };
     let out = execute_bash_async_prepared(
         "printf 'out\\n'; printf 'err\\n' >&2",
@@ -16456,12 +16803,14 @@ async fn provider_responses_large_terminal_frame_completes_over_http() -> Result
     let terminal = json!({"type":"response.completed", "response": {
         "status":"completed", "usage":{"input_tokens":17,"output_tokens":9},
         "output":[{"type":"reasoning", "id":"rs_large", "summary":[],
-            "encrypted_content":"x".repeat(300_000)}]}});
+            "encrypted_content":"x".repeat(300_000)},
+            {"type":"message", "id":"msg_1", "role":"assistant", "content":[
+                {"type":"output_text", "text":"visible answer"}]}]}});
     let streamed_item = json!({"type":"response.output_item.done", "item": {
         "type":"reasoning", "id":"rs_large", "summary":[],
         "encrypted_content":"streamed-state"}});
     let body = format!(
-        "data: {streamed_item}\n\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"visible answer\"}}\n\nevent: response.completed\ndata: {terminal}\n\n"
+        "data: {streamed_item}\n\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"out of order preview\"}}\n\nevent: response.completed\ndata: {terminal}\n\n"
     );
     for contract in [
         RequestContract::ChatGptResponses,
@@ -16520,13 +16869,23 @@ async fn provider_responses_large_terminal_frame_completes_over_http() -> Result
         } else {
             assert!(reasoning.is_none());
         }
+        let events = drain_events(&mut rx);
+        let text_updates = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::TextDelta(text) => Some(("delta", text.as_str())),
+                AgentEvent::TextBlockComplete(text) => Some(("complete", text.as_str())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         assert_eq!(
-            drain_events(&mut rx)
-                .iter()
-                .filter(|event| matches!(event,
-            AgentEvent::TextDelta(text) if text == "visible answer"))
-                .count(),
-            1
+            text_updates,
+            [
+                ("delta", "out of order preview"),
+                ("complete", ""),
+                ("delta", "visible answer"),
+                ("complete", "visible answer"),
+            ]
         );
     }
     Ok(())
@@ -16742,6 +17101,46 @@ fn sync_runner_times_out() {
     .expect_err("expected timeout");
     assert!(err.contains("timed out after"), "{err}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sync_runner_times_out_while_stdin_is_blocked() {
+    let mut cmd = Command::new(bash_executable_path());
+    cmd.args([
+        "--noprofile",
+        "--norc",
+        "-c",
+        "printf 'waiting\\n'; exec sleep 5",
+    ]);
+    let started = std::time::Instant::now();
+    let error = run_sync_command_limited(
+        cmd,
+        Some(&"x".repeat(1024 * 1024)),
+        1024,
+        "blocked input fixture",
+        Duration::from_millis(500),
+    )
+    .expect_err("stdin should share the process deadline");
+    assert!(error.contains("timed out after 500ms"), "{error}");
+    assert!(error.contains("waiting\n"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+#[test]
+fn sync_runner_delivers_stdin_and_closes_the_pipe() {
+    let mut cmd = Command::new(bash_executable_path());
+    cmd.args(["--noprofile", "--norc", "-c", "cat; printf 'end\\n'"]);
+    let input = "input line\n".repeat(16_384);
+    let (out, _, status) = run_sync_command_limited(
+        cmd,
+        Some(&input),
+        input.len() + 128,
+        "echo input fixture",
+        Duration::from_secs(5),
+    )
+    .expect("all input should arrive before EOF");
+    assert_eq!(status, 0);
+    assert_eq!(out.render("stdout"), format!("{input}end\n"));
 }
 
 #[cfg(unix)]
@@ -16973,19 +17372,6 @@ fn sync_runner_reaps_background_children_after_shell_exit() {
 
 #[test]
 fn code_loop_and_verification_guards_persist_strategy_state() {
-    let mut state = CodeLoopState::default();
-    for _ in 0..2 {
-        state.note_mutation();
-        state.note_verification("focused");
-    }
-    state.note_mutation();
-    let blocked = state
-        .guard("V")
-        .expect("third edit/verify cycle must pivot");
-    assert!(blocked.contains("PIVOT REQUIRED"), "{blocked}");
-    state.note_review();
-    assert!(state.guard("V").is_none());
-
     let all_gates = verification::classify(CANONICAL_REQUIRED_GATES_COMMAND).unwrap();
     let release_gate = verification::classify("cargo test --release --locked").unwrap();
     let mut ledger = WorkLedger::default();
@@ -17319,6 +17705,46 @@ fn read_file_explicit_window_uses_larger_model_context_cap_and_cache() {
 }
 
 #[test]
+fn read_file_cache_bounds_retention_and_invalidates_after_mutation() {
+    let root = temp_test_dir("bounded-read-cache");
+    let root = std::fs::canonicalize(root).unwrap();
+    let path = root.join("test.txt");
+    std::fs::write(&path, "old\n").unwrap();
+    let cache = Arc::new(Mutex::new(ReadFileCache::default()));
+    let view = json!({"path":"test.txt", "offset":1, "limit":1});
+    let read = || {
+        execute_tool_with_cache("read_file", &view, &root, None, Some(&cache), None, None).unwrap()
+    };
+    assert!(read().contains("old"));
+    let mutation = mutation_preview::prepare_write_file(&root, "test.txt", "new\n").unwrap();
+    execute_tool_with_cache(
+        "write_file",
+        &json!({"path":"test.txt","content":"new\n"}),
+        &root,
+        None,
+        Some(&cache),
+        None,
+        Some(mutation),
+    )
+    .unwrap();
+    assert!(cache.lock().unwrap().files.is_empty());
+    assert!(read().contains("new"));
+    let signature = file_signature_from_metadata(&std::fs::metadata(&path).unwrap());
+    let mut cache = cache.lock().unwrap();
+    for n in 0..100 {
+        cache.record_window(
+            root.join(n.to_string()),
+            signature,
+            vec![(1, "x".repeat(64 * 1024))],
+            Some(1),
+        );
+        assert!(cache.files.len() <= ReadFileCache::MAX_FILES);
+        assert!(cache.accounted_bytes <= ReadFileCache::MAX_BYTES);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn read_file_cache_records_the_actual_eof_when_offset_is_past_it() {
     let root = temp_test_dir("read-file-cache-past-eof");
     let root = std::fs::canonicalize(root).expect("canonical temp dir");
@@ -17570,7 +17996,7 @@ fn read_symbol_requires_exactly_one_selector() {
         &json!({"path": "lib.rs", "symbol": "target", "line": 12}),
     )
     .expect("both selectors should be rejected");
-    assert!(both.contains("only one"), "{both}");
+    assert!(both.contains("exactly one"), "{both}");
 
     for input in [
         json!({"path": "lib.rs", "line": 0}),
@@ -18329,6 +18755,16 @@ fn http_tool_blocks_local_and_internal_destinations_by_default() {
         std::env::set_var(HTTP_TOOL_ALLOW_PRIVATE_ENV, "1");
         std::env::set_var(HTTP_TOOL_ALLOW_LINK_LOCAL_ENV, "1");
     }
+    for ip in [
+        Ipv4Addr::new(100, 100, 100, 200).into(),
+        Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254).into(),
+    ] {
+        assert!(http_tool_blocked_ip_reason(ip).is_none());
+        unsafe { std::env::remove_var(HTTP_TOOL_ALLOW_PRIVATE_ENV) };
+        assert!(http_tool_blocked_ip_reason(ip).is_some());
+        unsafe { std::env::set_var(HTTP_TOOL_ALLOW_PRIVATE_ENV, "1") };
+    }
+
     for target in [
         "http://127.0.0.1:1/",
         "http://10.0.0.1/",
@@ -18358,6 +18794,21 @@ fn http_tool_blocks_local_and_internal_destinations_by_default() {
     restore_env_var(HTTP_TOOL_ALLOW_LINK_LOCAL_ENV, old_link_local);
     restore_env_var(HTTP_TOOL_ALLOW_LOOPBACK_ENV, old_loopback);
     restore_env_var(HTTP_TOOL_ALLOW_PRIVATE_ENV, old_private);
+}
+
+#[test]
+fn http_tool_checks_translated_addresses_and_rejects_special_prefixes() {
+    let _guard = EnvGuard::new(&[HTTP_TOOL_ALLOW_PRIVATE_ENV]);
+    unsafe { std::env::remove_var(HTTP_TOOL_ALLOW_PRIVATE_ENV) };
+    let reason = |ip: &str| http_tool_blocked_ip_reason(ip.parse().expect("IP fixture"));
+    assert_eq!(
+        reason("64:ff9b::c0a8:102"),
+        Some("IPv4-embedded IPv6 blocked address")
+    );
+    assert!(reason("64:ff9b::101:101").is_none());
+    assert!(reason("64:ff9b:1::1").is_some());
+    assert!(reason("100::1").is_some());
+    assert!(reason("198.18.0.1").is_some());
 }
 
 #[test]
@@ -18868,9 +19319,12 @@ async fn builtin_http_tool_decompresses_gzip_inside_text_read_cap() {
         let mut request = [0u8; 1024];
         let read = stream.read(&mut request).expect("read gzip request");
         let headers = String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
-        assert!(headers.contains("accept-encoding:"), "{headers}");
-        assert!(headers.contains("gzip"), "{headers}");
-        assert!(headers.contains("br"), "{headers}");
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.trim() == "accept-encoding: gzip"),
+            "{headers}"
+        );
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -20605,6 +21059,7 @@ fn pack_runtime_tool_promotion_is_opted_in_atomic_and_policy_fenced() {
         tools: Vec::new(),
         ui_protocol: None,
         tool_protocol: None,
+        progress_protocol: None,
         promoted_tools: Vec::new(),
         manifest_sha256: "manifest".into(),
         state: json!({"old":true}),
@@ -20644,6 +21099,7 @@ fn pack_runtime_tool_promotion_is_opted_in_atomic_and_policy_fenced() {
             tools: Vec::new(),
             ui_protocol: None,
             tool_protocol: Some(1),
+            progress_protocol: None,
             promoted_tools: Vec::new(),
             manifest_sha256: "manifest".into(),
             state: json!({"old":true}),
@@ -20761,6 +21217,7 @@ fn pack_runtime_default_always_profile_does_not_prompt() {
         tools: Vec::new(),
         ui_protocol: None,
         tool_protocol: None,
+        progress_protocol: None,
         promoted_tools: Vec::new(),
         manifest_sha256: "manifest".to_string(),
         state: Value::Null,
@@ -20805,6 +21262,7 @@ fn pack_runtime_always_approval_is_exact_identity_scoped() {
         tools: Vec::new(),
         ui_protocol: None,
         tool_protocol: None,
+        progress_protocol: None,
         promoted_tools: Vec::new(),
         manifest_sha256: "manifest".to_string(),
         state: Value::Null,
@@ -20918,6 +21376,7 @@ fn pack_runtime_activation_is_revoked_when_safety_policy_changes() {
             }],
             ui_protocol: None,
             tool_protocol: None,
+            progress_protocol: None,
             promoted_tools: Vec::new(),
             manifest_sha256: "manifest".to_string(),
             state: Value::Null,
@@ -21177,6 +21636,7 @@ fn pack_runtime_invocation_application_is_atomic() {
         tools: Vec::new(),
         ui_protocol: None,
         tool_protocol: None,
+        progress_protocol: None,
         promoted_tools: Vec::new(),
         manifest_sha256: "manifest".to_string(),
         state: json!({"old": true}),
@@ -21511,6 +21971,7 @@ fn configure_stream_recovery_agent(agent: &mut Agent, contract: RequestContract)
         RequestContract::OpenAiChatCompletions => "deepseek",
         RequestContract::OpenAiResponses => "openai",
         RequestContract::ChatGptResponses => "chatgpt",
+        RequestContract::AcpStdio => "agy",
     };
     let mut profile = built_in_provider_profiles()
         .into_iter()
@@ -23472,7 +23933,7 @@ fn deepseek_review_respects_declared_effort_limits_and_loopback_vendor_isolation
     let summary = agent.prepare_summary_request(&[], "")?;
     let summary: Value = serde_json::from_slice(
         summary
-            .request
+            .http_request()
             .body()
             .and_then(reqwest::Body::as_bytes)
             .context("summary bytes")?,
@@ -23555,7 +24016,7 @@ fn deepseek_request_maps_effort_and_isolates_vendor_fields() -> Result<()> {
     let summary = agent.prepare_summary_request(&[], "")?;
     let summary: Value = serde_json::from_slice(
         summary
-            .request
+            .http_request()
             .body()
             .and_then(reqwest::Body::as_bytes)
             .context("summary bytes")?,
@@ -25958,6 +26419,7 @@ fn slash_allow_and_allowed_include_active_runtime_tools() {
         }],
         ui_protocol: None,
         tool_protocol: None,
+        progress_protocol: None,
         promoted_tools: Vec::new(),
         manifest_sha256: "manifest".to_string(),
         state: Value::Null,
@@ -28424,6 +28886,7 @@ fn usage_total_and_input_tokens_match_status_semantics() {
         cache_create: 2_000,
         cache_read: 40_000,
         cost_usd: None,
+        unpriced_cost_usd: 0.0,
     };
 
     assert_eq!(usage.actual_input_tokens(), 120_000);
@@ -28543,6 +29006,7 @@ fn usage_pricing_for_local_provider_is_zero_cost() {
         cache_create: 0,
         cache_read: 25_869,
         cost_usd: None,
+        unpriced_cost_usd: 0.0,
     };
 
     assert_eq!(pricing.estimate(usage), 0.0);
@@ -28590,6 +29054,7 @@ fn openai_responses_pricing_applies_documented_long_context_tier() {
         cache_create: 0,
         cache_read: 0,
         cost_usd: None,
+        unpriced_cost_usd: 0.0,
     };
     for (model, expected) in [
         ("gpt-6.2-astra", 10.8),
@@ -28669,6 +29134,7 @@ fn anthropic_fable_pricing_matches_published_rates() {
         cache_create: 134_837,
         cache_read: 261_781,
         cost_usd: None,
+        unpriced_cost_usd: 0.0,
     };
     let estimate = pricing.estimate(usage);
 
@@ -28736,6 +29202,7 @@ fn anthropic_wire_cost_is_repriced_for_supported_claude_models() {
         cache_create: 134_837,
         cache_read: 261_781,
         cost_usd: Some(0.49736735),
+        unpriced_cost_usd: 0.0,
     };
 
     agent.finalize_usage_metrics(&mut usage);
@@ -28763,6 +29230,7 @@ fn glm_flash_usage_pricing_matches_published_list_rates() {
             cache_create: 1_000_000,
             cache_read: 1_000_000,
             cost_usd: None,
+            unpriced_cost_usd: 0.0,
         };
         assert!((pricing.estimate(usage) - 0.68).abs() < 1e-12, "{model}");
     }
@@ -28782,6 +29250,7 @@ fn glm_wire_cost_is_preserved_when_provider_reports_it() {
         cache_create: 0,
         cache_read: 0,
         cost_usd: Some(0.123),
+        unpriced_cost_usd: 0.0,
     };
 
     agent.finalize_usage_metrics(&mut usage);
@@ -28810,6 +29279,7 @@ fn anthropic_api_provider_uses_anthropic_model_pricing_for_custom_profiles() {
         cache_create: 0,
         cache_read: 0,
         cost_usd: None,
+        unpriced_cost_usd: 0.0,
     };
 
     assert_eq!(custom.estimate(usage), direct.estimate(usage));
@@ -28830,18 +29300,20 @@ fn usage_pricing_overrides_control_budget_estimate_without_mutating_process_env(
         cache_create: 3_000_000,
         cache_read: 4_000_000,
         cost_usd: None,
+        unpriced_cost_usd: 0.0,
     };
     assert_eq!(pricing.estimate(usage), 15.0);
 }
 
 #[test]
-fn usage_add_drops_exact_cost_when_mixing_unpriced_nonzero_usage() {
+fn usage_add_preserves_exact_cost_when_mixing_unpriced_nonzero_usage() {
     let mut usage = Usage {
         input: 1_000,
         output: 100,
         cache_create: 0,
         cache_read: 0,
         cost_usd: Some(0.01),
+        unpriced_cost_usd: 0.0,
     };
     usage.add(Usage {
         input: 1_000,
@@ -28849,19 +29321,22 @@ fn usage_add_drops_exact_cost_when_mixing_unpriced_nonzero_usage() {
         cache_create: 0,
         cache_read: 0,
         cost_usd: None,
+        unpriced_cost_usd: 0.0,
     });
 
-    assert_eq!(usage.cost_usd, None);
+    assert_eq!(usage.cost_usd, Some(0.01));
+    assert!((usage.estimated_cost_usd() - 0.0115).abs() < 1e-10);
 }
 
 #[test]
-fn usage_add_saturates_counts_and_drops_non_finite_cost() {
+fn usage_add_saturates_counts_and_cost_without_repricing() {
     let mut usage = Usage {
         input: u64::MAX,
         output: u64::MAX,
         cache_create: u64::MAX,
         cache_read: u64::MAX,
         cost_usd: Some(f64::MAX),
+        unpriced_cost_usd: 0.0,
     };
     usage.add(Usage {
         input: 1,
@@ -28869,13 +29344,16 @@ fn usage_add_saturates_counts_and_drops_non_finite_cost() {
         cache_create: 1,
         cache_read: 1,
         cost_usd: Some(f64::MAX),
+        unpriced_cost_usd: 0.0,
     });
 
     assert_eq!(usage.input, u64::MAX);
     assert_eq!(usage.output, u64::MAX);
     assert_eq!(usage.cache_create, u64::MAX);
     assert_eq!(usage.cache_read, u64::MAX);
-    assert_eq!(usage.cost_usd, None);
+    assert_eq!(usage.cost_usd, Some(f64::MAX));
+    assert_eq!(usage.estimated_cost_usd(), f64::MAX);
+    assert!(usage.is_valid());
 }
 
 #[test]
@@ -28929,6 +29407,7 @@ fn usage_fallback_estimates_missing_output_when_input_usage_is_present() {
         cache_create: 0,
         cache_read: 0,
         cost_usd: None,
+        unpriced_cost_usd: 0.0,
     };
 
     agent.finalize_turn_usage_metrics(&mut usage, &blocks);
@@ -30057,6 +30536,7 @@ fn legacy_bundled_providers_are_pruned_from_catalog() -> Result<()> {
                 "kimi",
                 "deepseek",
                 "local",
+                "agy",
             ]
         );
 
@@ -30907,8 +31387,17 @@ fn default_provider_catalog_includes_core_multi_provider_set() -> Result<()> {
                 "kimi",
                 "deepseek",
                 "local",
+                "agy",
             ]
         );
+        let agy = catalog
+            .providers
+            .iter()
+            .find(|p| p.id == "agy")
+            .expect("agy provider");
+        assert_eq!(agy.api_provider, ApiProvider::Agy);
+        assert_eq!(request_contract_for_profile(agy), RequestContract::AcpStdio);
+        assert!(!agy.requires_api_key);
         let kimi = catalog
             .providers
             .iter()
@@ -31633,6 +32122,34 @@ fn anthropic_web_reauth_keeps_existing_oauth_until_replacement_succeeds() -> Res
     restore_env_var("DEXT_SKIP_BROWSER_OPEN", old_skip_browser);
     let _ = std::fs::remove_dir_all(&root);
     result
+}
+
+#[test]
+fn chatgpt_web_reauth_keeps_existing_credential_until_replacement() -> Result<()> {
+    let _env = EnvGuard::new(&["DEXT_HOME", "DEXT_SKIP_BROWSER_OPEN"]);
+    let root = temp_test_dir("chatgpt-web-reauth");
+    let _cleanup = RemoveDirOnDrop(root.clone());
+    unsafe {
+        std::env::set_var("DEXT_HOME", &root);
+        std::env::set_var("DEXT_SKIP_BROWSER_OPEN", "1");
+    }
+    let mut store = AuthStore::default();
+    store.providers.insert(
+        "chatgpt".into(),
+        StoredCredential::OAuth {
+            access_token: "fixture-access".into(),
+            refresh_token: Some("fixture-refresh".into()),
+            expires_at: Some(4_102_444_800),
+        },
+    );
+    save_auth_store(&store)?;
+    let login = login_provider(Some("chatgpt"), Some("web"), false)?;
+    assert!(login.awaiting_credentials);
+    assert!(cancel_pending_oauth_login());
+    assert!(
+        matches!(load_auth_store()?.providers.get("chatgpt"), Some(StoredCredential::OAuth { access_token, .. }) if access_token == "fixture-access")
+    );
+    Ok(())
 }
 
 #[test]
@@ -32629,6 +33146,7 @@ fn request_capabilities_and_pricing_come_from_active_profile_metadata() -> Resul
         cache_read: 4_000_000,
         cache_create: 3_000_000,
         cost_usd: None,
+        unpriced_cost_usd: 0.0,
     };
     agent.finalize_usage_metrics(&mut usage);
     assert_eq!(usage.cost_usd, Some(15.0));
@@ -34231,7 +34749,7 @@ fn model_review_haiku_off_disables_default_thinking_and_omits_replay() -> Result
         assert!(body["messages"].to_string().contains("call_1"));
         let summary = agent.prepare_summary_request(&agent.history, "")?;
         let body: Value =
-            serde_json::from_slice(summary.request.body().unwrap().as_bytes().unwrap())?;
+            serde_json::from_slice(summary.http_request().body().unwrap().as_bytes().unwrap())?;
         assert_eq!(body["thinking"]["type"], "disabled");
         assert_eq!(body["output_config"]["effort"], "low");
         assert!(body.get("tools").is_none());
@@ -34875,6 +35393,7 @@ fn provider_requests_preserve_tool_result_failures_without_mutating_history() ->
                         .context("Responses tool result")?,
                     "output",
                 ),
+                RequestContract::AcpStdio => unreachable!("HTTP tool result test"),
             };
             let expected = if contract == RequestContract::AnthropicMessages {
                 assert_eq!(
@@ -34930,6 +35449,7 @@ async fn failed_tool_continues_after_provider_retry_without_reexecuting() -> Res
                             "id":item_id, "call_id":id, "name":name, "arguments":arguments}]}}),
                 ]
             }
+            RequestContract::AcpStdio => unreachable!("HTTP SSE test"),
         };
         events
             .into_iter()
@@ -35398,9 +35918,9 @@ fn chatgpt_large_summary_request_gzip_preserves_json_and_summary_cap() -> Result
         }],
     }];
     let summary = agent.prepare_summary_request(&old, &evidence)?;
-    assert_eq!(summary.request.headers()["content-encoding"], "gzip");
+    assert_eq!(summary.http_request().headers()["content-encoding"], "gzip");
     let wire = summary
-        .request
+        .http_request()
         .body()
         .and_then(reqwest::Body::as_bytes)
         .unwrap();
@@ -35424,7 +35944,13 @@ fn chatgpt_large_summary_request_gzip_preserves_json_and_summary_cap() -> Result
             .contains(evidence.trim())
     );
     let small = agent.prepare_summary_request(&old, "small evidence")?;
-    assert!(small.request.headers().get("content-encoding").is_none());
+    assert!(
+        small
+            .http_request()
+            .headers()
+            .get("content-encoding")
+            .is_none()
+    );
     let error = agent
         .prepare_summary_request(&old, &"x".repeat(PROVIDER_JSON_BODY_CAP + 1))
         .err()
@@ -36674,7 +37200,7 @@ fn lean_tool_profile_keeps_descriptions_useful_and_schemas_slim() {
         .expect("read_symbol tool");
     let wired = tools::wire_tools(&[read_symbol], ToolProfile::Lean);
     assert!(wired[0].description.contains("enclosing block"));
-    assert!(wired[0].description.contains("Rust AST selectors"));
+    assert!(wired[0].description.contains("Rust outline"));
 
     let write_file = provider_tool_definitions()
         .into_iter()
@@ -36808,6 +37334,7 @@ fn all_provider_tool_wrappers_preserve_dynamic_tool_semantics() {
         }],
         ui_protocol: None,
         tool_protocol: None,
+        progress_protocol: None,
         promoted_tools: Vec::new(),
         manifest_sha256: "manifest".to_string(),
         state: Value::Null,
@@ -36904,6 +37431,7 @@ fn all_provider_tool_wrappers_preserve_dynamic_tool_semantics() {
                 assert_eq!(tool["description"], runtime.description);
                 assert_eq!(tool["parameters"], runtime.schema);
             }
+            RequestContract::AcpStdio => unreachable!("HTTP tool schema test"),
         }
     }
 
@@ -36969,6 +37497,7 @@ fn tool_disabled_models_expose_no_static_or_dynamic_tools() {
         }],
         ui_protocol: None,
         tool_protocol: None,
+        progress_protocol: None,
         promoted_tools: Vec::new(),
         manifest_sha256: "manifest".to_string(),
         state: Value::Null,
@@ -39996,4 +40525,251 @@ fn env_prompt_sections_emit_every_reachable_cap_hint() {
         );
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn undo_rejects_malformed_actions_before_mutating_checkpoint_state() {
+    let root = temp_test_dir("undo-invalid-actions");
+    git_ok(&root, &["init", "-q"]);
+    git_ok(&root, &["config", "user.email", "test@example.invalid"]);
+    git_ok(&root, &["config", "user.name", "Test"]);
+    std::fs::write(root.join("tracked.txt"), "base\n").unwrap();
+    git_ok(&root, &["add", "tracked.txt"]);
+    git_ok(&root, &["commit", "-qm", "base"]);
+    let base = git_stdout(&root, &["rev-parse", "HEAD"]);
+    let cp = git_checkpoints::create_checkpoint(&root, "edit_file", &["tracked.txt".into()], 1)
+        .unwrap()
+        .unwrap();
+    std::fs::write(root.join("tracked.txt"), "changed\n").unwrap();
+    git_ok(&root, &["commit", "-qam", "next"]);
+    let head = git_stdout(&root, &["rev-parse", "HEAD"]);
+    assert_ne!(base, head);
+    let storage = root.join(".dext/checkpoints");
+    let manifest = std::fs::read(storage.join("manifest.txt")).unwrap();
+    std::fs::remove_file(storage.join("operation.lock")).unwrap();
+    let mut agent = test_agent(&root);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    agent.set_sink(Box::new(ChannelSink { tx }));
+    for fields in [
+        vec!["--apply", "--reset-head"],
+        vec!["--apply", &cp.id, "--typo"],
+        vec!["--reset-head", "--typo"],
+        vec!["--repair", "extra"],
+        vec!["--prune", "extra"],
+        vec!["--preview", "--apply"],
+    ] {
+        let args = fields.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert_eq!(handle_undo_cli(&args, &root), 2, "{args:?}");
+        assert_eq!(
+            handle_slash(&format!("/undo {}", fields.join(" ")), &mut agent),
+            Some(true)
+        );
+        assert!(
+            drain_events(&mut rx).iter().any(|event| matches!(event,
+            AgentEvent::Slash(text) if text.contains("usage: /undo"))),
+            "{args:?}"
+        );
+    }
+    assert_eq!(git_stdout(&root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "changed\n"
+    );
+    assert_eq!(
+        std::fs::read(storage.join("manifest.txt")).unwrap(),
+        manifest
+    );
+    assert!(!storage.join("operation.lock").exists());
+    let apply = parse_undo_action(&[&cp.id, "--apply"], false).unwrap();
+    run_undo_action(&root, apply, 10).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "base\n"
+    );
+    assert_eq!(git_stdout(&root, &["rev-parse", "HEAD"]), head);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn undo_diff_preview_is_read_only_scoped_bounded_and_redacted() {
+    let root = temp_test_dir("undo-diff-preview");
+    git_ok(&root, &["init", "-q"]);
+    git_ok(&root, &["config", "user.email", "test@example.invalid"]);
+    git_ok(&root, &["config", "user.name", "Test"]);
+    std::fs::write(root.join(".gitattributes"), "tracked.txt diff=fixture\n").unwrap();
+    for file in ["tracked.txt", "unrelated.txt", ".env"] {
+        std::fs::write(root.join(file), "before\n").unwrap();
+    }
+    git_ok(&root, &["add", "--all"]);
+    git_ok(&root, &["commit", "-qm", "base"]);
+    let cp = git_checkpoints::create_checkpoint(&root, "edit_file", &["tracked.txt".into()], 1)
+        .unwrap()
+        .unwrap();
+    let latest = git_checkpoints::create_checkpoint(&root, "bash", &[], 2)
+        .unwrap()
+        .unwrap();
+    let lock = root.join(".dext/checkpoints/operation.lock");
+    std::fs::remove_file(&lock).unwrap();
+    let index_before = std::fs::read(root.join(".git/index")).unwrap();
+    let fixture_value = "fixture-value-42".repeat(2);
+    let content = format!(
+        "added visible line\npassword = \"{fixture_value}\"\n{}",
+        "padding\n".repeat(2500)
+    );
+    std::fs::write(root.join("tracked.txt"), &content).unwrap();
+    std::fs::write(root.join("unrelated.txt"), "unrelated change\n").unwrap();
+    std::fs::write(root.join(".env"), "sensitive file contents\n").unwrap();
+    git_ok(&root, &["config", "diff.external", "touch unexpected-diff"]);
+    git_ok(
+        &root,
+        &[
+            "config",
+            "diff.fixture.textconv",
+            "touch unexpected-textconv",
+        ],
+    );
+
+    let stat = run_undo_action(
+        &root,
+        parse_undo_action(&["--preview", &cp.id], true).unwrap(),
+        20,
+    )
+    .unwrap();
+    assert!(stat.contains("tracked.txt"), "{stat}");
+    assert!(stat.contains(&format!("/undo {} --apply", cp.id)), "{stat}");
+    assert!(
+        !stat.contains(&format!("/undo {} --apply", latest.id)),
+        "{stat}"
+    );
+    assert!(
+        !stat.contains("Unified diff") && !stat.contains("added visible line"),
+        "{stat}"
+    );
+    let expanded = run_undo_action(
+        &root,
+        parse_undo_action(&["--diff", &cp.id], true).unwrap(),
+        20,
+    )
+    .unwrap();
+    assert!(expanded.contains("+added visible line"), "{expanded}");
+    assert!(
+        !expanded.contains(&fixture_value),
+        "fixture value was not redacted"
+    );
+    assert!(expanded.contains("[REDACTED_SECRET]"));
+    assert!(expanded.contains("[output truncated]"));
+    assert!(!expanded.contains("unrelated.txt"));
+    assert!(expanded.len() < 21 * 1024);
+    let withheld = run_undo_action(
+        &root,
+        parse_undo_action(&["--diff", &latest.id], true).unwrap(),
+        20,
+    )
+    .unwrap();
+    assert!(
+        withheld.contains("sensitive or unverifiable path"),
+        "{withheld}"
+    );
+    assert!(!withheld.contains("sensitive file contents"));
+    assert!(parse_undo_action(&["--diff", "--apply"], true).is_none());
+    assert_eq!(
+        std::fs::read(root.join(".git/index")).unwrap(),
+        index_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        content
+    );
+    assert!(!lock.exists());
+    assert!(!root.join("unexpected-diff").exists() && !root.join("unexpected-textconv").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn turn_image_cache_reuses_bytes_without_reusing_disclosure_or_request_budget() {
+    let root = temp_test_dir("request-image-turn-cache");
+    let path = root.join("sample.png");
+    write_test_png(&path, [12, 34, 56, 255]);
+    let mut agent = test_agent(&root);
+    let target = agent.image_disclosure_target();
+    let block = image_reference_for_test(&path, &target);
+    let reference = block_image_reference(&block).unwrap().0;
+    agent.history = vec![Message {
+        role: "user".into(),
+        content: vec![block],
+    }];
+    let cache = &agent.turn_image_cache;
+    let first = image::TurnImageCache::approved_bytes(cache, &reference, None).unwrap();
+    let second = image::TurnImageCache::approved_bytes(cache, &reference, None).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    let wire = |target: &str| {
+        serde_json::to_string(
+            &anthropic_wire_messages_cached(&agent.history, false, target, None, cache).unwrap(),
+        )
+        .unwrap()
+    };
+    assert!(wire(&target).contains("base64"));
+    assert!(!wire("different-route").contains("base64"));
+    assert!(
+        serde_json::to_string(&agent.history_to_oai_messages("system"))
+            .unwrap()
+            .contains("data:image/jpeg;base64")
+    );
+    let mut budget = image::ImageBudget {
+        images: 0,
+        encoded_bytes: image::TURN_ENCODED_BYTE_CAP - first.len() + 1,
+    };
+    assert!(active_image_wire_cached(&reference, None, &mut budget, cache).is_err());
+    assert_eq!(budget.images, 0);
+    let mut wrong = reference.clone();
+    wrong.width += 1;
+    assert!(
+        image::TurnImageCache::approved_bytes(cache, &wrong, None)
+            .unwrap_err()
+            .contains("metadata changed")
+    );
+    write_test_png(&path, [65, 43, 21, 255]);
+    assert!(wire(&target).contains("source changed"));
+    assert!(!wire(&target).contains("base64"));
+    std::fs::remove_file(&path).unwrap();
+    assert!(image::TurnImageCache::approved_bytes(cache, &reference, None).is_err());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn read_symbol_outline_is_bounded_and_reports_partial_parse() {
+    let root = temp_test_dir("read-symbol-outline");
+    let input = json!({"path": "lib.rs", "outline": true});
+    std::fs::write(
+        root.join("lib.rs"),
+        "/// docs\nmod nested {\n    fn visible() {}\n}\nfn unfinished() {\n",
+    )
+    .unwrap();
+    let outline = execute_tool("read_symbol", &input, &root).unwrap();
+    assert!(outline.contains("1-4  mod nested"), "{outline}");
+    assert!(outline.contains("3-3  fn nested::visible"), "{outline}");
+    assert!(outline.contains("partial parse"), "{outline}");
+    assert!(!outline.contains("/// docs"));
+    for invalid in [
+        json!({"path":"lib.rs", "outline":true, "line":1}),
+        json!({"path":"lib.rs", "outline":true, "symbol":""}),
+        json!({"path":"lib.rs", "outline":1}),
+    ] {
+        assert!(tool_policy::tool_input_issue("read_symbol", &invalid).is_some());
+        assert!(execute_tool("read_symbol", &invalid, &root).is_err());
+    }
+    let source = (0..220)
+        .map(|n| format!("fn item_{n}() {{}}\n"))
+        .collect::<String>();
+    std::fs::write(root.join("lib.rs"), source).unwrap();
+    let outline = execute_tool("read_symbol", &input, &root).unwrap();
+    assert_eq!(outline.lines().count(), 201);
+    assert!(outline.ends_with("[outline truncated]\n"));
+    assert!(
+        tools::provider_tool_definitions()
+            .iter()
+            .any(|tool| tool.name == "read_symbol"
+                && tool.input_schema["properties"]["outline"]["type"] == "boolean")
+    );
+    let _ = std::fs::remove_dir_all(root);
 }

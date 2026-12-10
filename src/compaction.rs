@@ -2,14 +2,48 @@ use crate::provider::RequestContract;
 use crate::streaming::{ProviderStreamParser, SseDecoder};
 use crate::{
     Agent, AgentEvent, Block, Usage, build_compacted_history, millis_u64,
-    render_compaction_evidence, sha256_hex_str, summarize_inline, tool_journal,
+    render_compaction_evidence, sha256_hex_str, summarize_inline,
 };
 use anyhow::{Context as _, Result, bail};
 use futures_util::StreamExt as _;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+pub(crate) fn prefix_digest(prefix: &[crate::Message]) -> Option<String> {
+    struct BoundedHash {
+        hash: Sha256,
+        remaining: usize,
+    }
+    impl std::io::Write for BoundedHash {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.remaining = self
+                .remaining
+                .checked_sub(bytes.len())
+                .ok_or_else(|| std::io::Error::other("compaction prefix exceeds its byte limit"))?;
+            self.hash.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = BoundedHash {
+        hash: Sha256::new(),
+        remaining: 4 * 1024 * 1024,
+    };
+    serde_json::to_writer(&mut writer, prefix).ok()?;
+    Some(
+        writer
+            .hash
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
 
 pub(crate) fn background_default() -> bool {
     crate::env_flag_default("DEXT_BACKGROUND_COMPACT", true)
@@ -47,11 +81,19 @@ pub(crate) struct BackgroundJob {
     pub(crate) split: usize,
     pub(crate) preserved: Vec<crate::Message>,
     pub(crate) before_chars: usize,
+    pub(crate) terminal_emitted: bool,
+}
+
+pub(crate) enum SummaryTransport {
+    Http {
+        client: reqwest::Client,
+        request: reqwest::Request,
+    },
+    Acp(crate::agy_acp::AcpSummaryRequest),
 }
 
 pub(crate) struct SummaryRequest {
-    pub(crate) client: reqwest::Client,
-    pub(crate) request: reqwest::Request,
+    pub(crate) transport: SummaryTransport,
     pub(crate) contract: RequestContract,
     pub(crate) first_byte: Duration,
     pub(crate) idle: Duration,
@@ -74,30 +116,74 @@ pub(crate) struct SummaryAccounting {
     pub(crate) retries: Vec<(u32, u64, String)>,
 }
 
+struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
+}
+
 pub(crate) struct SummaryWorker {
     pub(crate) task: tokio::task::JoinHandle<Result<String>>,
-    pub(crate) cancel: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<tokio::sync::Notify>,
+    done: Arc<tokio::sync::Notify>,
     pub(crate) accounting: Arc<Mutex<SummaryAccounting>>,
     pub(crate) started: Instant,
 }
 
 impl Drop for SummaryWorker {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::SeqCst);
+        self.request_cancel();
         self.task.abort();
     }
 }
 
 impl SummaryWorker {
+    pub(crate) fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        self.cancel_notify.notify_waiters();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancellation_requested(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        future: impl std::future::Future<Output = Result<String>> + Send + 'static,
+        accounting: SummaryAccounting,
+    ) -> Self {
+        let done = Arc::new(tokio::sync::Notify::new());
+        let guard = NotifyOnDrop(done.clone());
+        Self {
+            task: tokio::spawn(async move {
+                let _guard = guard;
+                future.await
+            }),
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(tokio::sync::Notify::new()),
+            done,
+            accounting: Arc::new(Mutex::new(accounting)),
+            started: Instant::now(),
+        }
+    }
+
     pub(crate) fn spawn(request: SummaryRequest, deadline: Option<Duration>) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
+        let done = Arc::new(tokio::sync::Notify::new());
         let accounting = Arc::new(Mutex::new(SummaryAccounting::default()));
         let stop = cancel.clone();
+        let stop_notify = cancel_notify.clone();
+        let done_guard = NotifyOnDrop(done.clone());
         let counts = accounting.clone();
         let task = tokio::spawn(async move {
-            let compute = request.compute(&counts);
+            let _done_guard = done_guard;
+            let compute = request.compute(&counts, &stop, &stop_notify);
             tokio::pin!(compute);
-            let mut tick = tokio::time::interval(Duration::from_millis(25));
             let timeout = async {
                 match deadline {
                     Some(deadline) => tokio::time::sleep(deadline).await,
@@ -106,23 +192,27 @@ impl SummaryWorker {
             };
             tokio::pin!(timeout);
             loop {
+                let notified = stop_notify.notified();
                 if stop.load(Ordering::SeqCst) {
                     counts.lock().unwrap_or_else(|e| e.into_inner()).unknown = true;
                     bail!("summary cancelled");
                 }
                 tokio::select! {
-                    result = &mut compute => return result,
+                    biased;
+                    _ = notified => continue,
                     _ = &mut timeout => {
                         counts.lock().unwrap_or_else(|e| e.into_inner()).unknown = true;
                         bail!("summary deadline exceeded");
                     }
-                    _ = tick.tick() => {}
+                    result = &mut compute => return result,
                 }
             }
         });
         Self {
             task,
             cancel,
+            cancel_notify,
+            done,
             accounting,
             started: Instant::now(),
         }
@@ -135,14 +225,35 @@ fn summary_rate_limited(message: &str) -> bool {
 }
 
 impl SummaryRequest {
-    async fn compute(&self, accounting: &Mutex<SummaryAccounting>) -> Result<String> {
+    #[cfg(test)]
+    pub(crate) fn http_request(&self) -> &reqwest::Request {
+        match &self.transport {
+            SummaryTransport::Http { request, .. } => request,
+            SummaryTransport::Acp(_) => panic!("expected HTTP summary transport"),
+        }
+    }
+
+    async fn compute(
+        &self,
+        accounting: &Mutex<SummaryAccounting>,
+        cancel: &AtomicBool,
+        cancel_notify: &tokio::sync::Notify,
+    ) -> Result<String> {
         for attempt in 1..=crate::MAX_STREAM_ATTEMPTS {
-            let result = self.attempt(accounting).await;
+            let result = self.attempt(accounting, cancel, cancel_notify).await;
             match result {
                 Ok((text, stop)) => {
-                    if let Some(reason) =
+                    let incomplete = if self.contract == RequestContract::AcpStdio {
+                        match stop.as_deref() {
+                            Some("end_turn") => None,
+                            Some("max_tokens") => Some("output_token_limit"),
+                            Some(reason) => bail!("agy summary ended without completing: {reason}"),
+                            None => bail!("agy summary result missing stop reason"),
+                        }
+                    } else {
                         crate::chatgpt_incomplete_reason(self.contract, stop.as_deref())
-                    {
+                    };
+                    if let Some(reason) = incomplete {
                         if reason == "content_filter" || attempt == crate::MAX_STREAM_ATTEMPTS {
                             bail!(
                                 "summary response was incomplete ({reason}) after {attempt} attempts"
@@ -173,7 +284,6 @@ impl SummaryRequest {
                     let plan = crate::orchestrator::classify_stream_error(&message);
                     // Speculation must not compete with a rate-limited foreground request.
                     if !plan.retry
-                        || !self.contract.is_responses()
                         || attempt == crate::MAX_STREAM_ATTEMPTS
                         || (self.speculative && summary_rate_limited(&message))
                     {
@@ -241,17 +351,31 @@ impl SummaryRequest {
     async fn attempt(
         &self,
         accounting: &Mutex<SummaryAccounting>,
+        cancel: &AtomicBool,
+        cancel_notify: &tokio::sync::Notify,
     ) -> Result<(String, Option<String>)> {
         accounting
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .inflight_open = true;
-        let request = self
-            .request
+        let (client, request) = match &self.transport {
+            SummaryTransport::Acp(acp) => {
+                let (text, mut usage, stop) =
+                    crate::agy_acp::run_acp_summary(acp, cancel, cancel_notify).await?;
+                if usage.total_tokens() == 0 {
+                    accounting.lock().unwrap_or_else(|e| e.into_inner()).unknown = true;
+                }
+                let blocks = vec![Block::Text { text: text.clone() }];
+                crate::Agent::fill_missing_usage_metrics(&mut usage, self.input_tokens, &blocks);
+                self.record_usage(usage, accounting);
+                return Ok((text, stop));
+            }
+            SummaryTransport::Http { client, request } => (client, request),
+        };
+        let request = request
             .try_clone()
             .ok_or_else(|| anyhow::anyhow!("summary request body is not cloneable"))?;
-        let response =
-            tokio::time::timeout(self.first_byte, self.client.execute(request)).await??;
+        let response = tokio::time::timeout(self.first_byte, client.execute(request)).await??;
         let status = response.status();
         if !status.is_success() {
             let text = crate::read_provider_error_body(response, self.idle)
@@ -261,15 +385,19 @@ impl SummaryRequest {
         }
         if !self.contract.is_responses() {
             let value = crate::read_provider_json_body(response, self.idle).await?;
-            let usage = if self.contract == RequestContract::AnthropicMessages {
+            let mut usage = if self.contract == RequestContract::AnthropicMessages {
                 Usage::parse(&value["usage"])
             } else {
-                Usage::parse_openai(&value["usage"])
+                let parsed = Usage::parse_openai(&value["usage"]);
+                if parsed.total_tokens() > 0 {
+                    parsed
+                } else {
+                    Usage::parse_openai_timings(&value["timings"]).unwrap_or_default()
+                }
             };
             if usage.total_tokens() == 0 {
                 accounting.lock().unwrap_or_else(|e| e.into_inner()).unknown = true;
             }
-            self.record_usage(usage, accounting);
             let text = if self.contract == RequestContract::AnthropicMessages {
                 value["content"]
                     .as_array()
@@ -284,6 +412,9 @@ impl SummaryRequest {
             } else {
                 crate::openai_summary_text_from_response(&value)?
             };
+            let blocks = vec![Block::Text { text: text.clone() }];
+            crate::Agent::fill_missing_usage_metrics(&mut usage, self.input_tokens, &blocks);
+            self.record_usage(usage, accounting);
             return Ok((text, None));
         }
         let mut decoder = SseDecoder::new(crate::streaming::sse_event_cap(self.contract));
@@ -500,10 +631,13 @@ impl Agent {
         }
         self.background.history_epoch = self.background.history_epoch.wrapping_add(1);
         self.background.config_epoch = self.background.config_epoch.wrapping_add(1);
-        if let Some(job) = self.background.job.take() {
-            job.worker.cancel.store(true, Ordering::SeqCst);
+        if let Some(mut job) = self.background.job.take() {
+            job.worker.request_cancel();
             job.worker.task.abort();
-            self.background_event(&job, "cancelled", reason, 0, None);
+            if !job.terminal_emitted {
+                self.background_event(&job, "cancelled", reason, 0, None);
+                job.terminal_emitted = true;
+            }
             self.background.job = Some(job);
             self.background.cooldown = Some(std::time::Instant::now());
         }
@@ -526,7 +660,7 @@ impl Agent {
 
     pub(crate) async fn settle_background(&mut self, reason: &str) {
         if let Some(mut job) = self.background.job.take() {
-            job.worker.cancel.store(true, Ordering::SeqCst);
+            job.worker.request_cancel();
             if tokio::time::timeout(std::time::Duration::from_millis(100), &mut job.worker.task)
                 .await
                 .is_err()
@@ -535,7 +669,9 @@ impl Agent {
                 let _ = (&mut job.worker.task).await;
             }
             self.account_background(&job);
-            self.background_event(&job, "cancelled", reason, 0, None);
+            if !job.terminal_emitted {
+                self.background_event(&job, "cancelled", reason, 0, None);
+            }
         }
     }
 
@@ -544,8 +680,16 @@ impl Agent {
             std::future::pending::<()>().await;
             return;
         };
-        while !job.worker.task.is_finished() && !self.interrupt.load(Ordering::SeqCst) {
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        loop {
+            let done = job.worker.done.notified();
+            if job.worker.task.is_finished() || self.interrupt.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = done => return,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
         }
     }
 
@@ -556,8 +700,8 @@ impl Agent {
             && job.config_epoch == self.background.config_epoch
             && job.config_digest == self.background_config_digest()
             && self.history.len() >= job.split
-            && tool_journal::input_sha256(&json!(&self.history[..job.split]))
-                .is_ok_and(|digest| digest == job.prefix_digest)
+            && prefix_digest(&self.history[..job.split])
+                .is_some_and(|digest| digest == job.prefix_digest)
             && Self::compact_split_is_pair_safe(&self.history, job.split)
     }
 
@@ -565,8 +709,13 @@ impl Agent {
         let Some(mut job) = self.background.job.take() else {
             return false;
         };
-        if self.interrupt.load(Ordering::SeqCst) || !self.background_eligible(&job) {
-            job.worker.cancel.store(true, Ordering::SeqCst);
+        let interrupted = self.interrupt.load(Ordering::SeqCst);
+        if interrupted || !self.background_eligible(&job) {
+            // Consume the idle interrupt before yielding. A later interrupt must not be cleared here.
+            if !wait && interrupted {
+                self.interrupt.store(false, Ordering::SeqCst);
+            }
+            job.worker.request_cancel();
             let _ =
                 tokio::time::timeout(std::time::Duration::from_millis(100), &mut job.worker.task)
                     .await;
@@ -575,7 +724,9 @@ impl Agent {
                 let _ = (&mut job.worker.task).await;
             }
             self.account_background(&job);
-            self.background_event(&job, "discarded", "invalidated", 0, None);
+            if !job.terminal_emitted {
+                self.background_event(&job, "discarded", "invalidated", 0, None);
+            }
             self.background.cooldown = Some(std::time::Instant::now());
             return false;
         }
@@ -592,7 +743,7 @@ impl Agent {
         tokio::pin!(deadline);
         let result = loop {
             if self.interrupt.load(Ordering::SeqCst) {
-                job.worker.cancel.store(true, Ordering::SeqCst);
+                job.worker.request_cancel();
                 if tokio::time::timeout(std::time::Duration::from_millis(100), &mut job.worker.task)
                     .await
                     .is_err()
@@ -635,10 +786,7 @@ impl Agent {
         }
         let candidate =
             build_compacted_history(&summary, job.preserved.clone(), &self.history[job.split..]);
-        let chars = candidate
-            .iter()
-            .map(Self::message_compaction_bytes)
-            .sum::<usize>();
+        let chars = self.history_chars_for(&candidate);
         if chars >= self.history_chars() || !Self::history_pairs_closed(&candidate) {
             self.background_event(&job, "discarded", "not_useful_or_unpaired", wait_ms, None);
             return false;
@@ -661,6 +809,7 @@ impl Agent {
             );
             return false;
         }
+        self.reset_agy_session();
         self.background.history_epoch = self.background.history_epoch.wrapping_add(1);
         self.sink.emit(AgentEvent::HistoryContextUpdated {
             chars: self.history_chars(),
@@ -706,11 +855,9 @@ impl Agent {
         if !Self::history_pairs_closed(&self.history[..split]) {
             return Ok(());
         }
-        let prefix = json!(&self.history[..split]);
-        if serde_json::to_vec(&prefix)?.len() > 4 * 1024 * 1024 {
+        let Some(prefix_digest) = prefix_digest(&self.history[..split]) else {
             return Ok(());
-        }
-        let prefix_digest = tool_journal::input_sha256(&prefix)?;
+        };
         if self.background.last_prefix.as_ref() == Some(&prefix_digest) {
             return Ok(());
         }
@@ -741,6 +888,7 @@ impl Agent {
             split,
             preserved,
             before_chars: self.history_chars(),
+            terminal_emitted: false,
         };
         self.background.last_prefix = Some(prefix_digest);
         self.background_event(&job, "running", "soft_threshold", 0, None);
@@ -779,8 +927,7 @@ mod tests {
         let request = client.get(format!("http://{address}")).build().unwrap();
         (
             SummaryRequest {
-                client,
-                request,
+                transport: SummaryTransport::Http { client, request },
                 contract: RequestContract::OpenAiResponses,
                 first_byte: Duration::from_secs(5),
                 idle: Duration::from_secs(5),
@@ -807,7 +954,15 @@ mod tests {
             (200, body.into()),
         ]);
         let accounting = Mutex::new(SummaryAccounting::default());
-        assert_eq!(request.compute(&accounting).await.unwrap(), "summary");
+        let cancel = AtomicBool::new(false);
+        let notify = tokio::sync::Notify::new();
+        assert_eq!(
+            request
+                .compute(&accounting, &cancel, &notify)
+                .await
+                .unwrap(),
+            "summary"
+        );
         let accounting = accounting.lock().unwrap();
         assert_eq!(accounting.usage.input, 5);
         assert_eq!(accounting.usage.output, 4);
@@ -825,7 +980,14 @@ mod tests {
         let body = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{}],\"usage\":{\"input_tokens\":17,\"output_tokens\":9}}}\n\n";
         let (request, server) = loopback_request(vec![(200, body.into())]);
         let accounting = Mutex::new(SummaryAccounting::default());
-        assert!(request.attempt(&accounting).await.is_err());
+        let cancel = AtomicBool::new(false);
+        let notify = tokio::sync::Notify::new();
+        assert!(
+            request
+                .attempt(&accounting, &cancel, &notify)
+                .await
+                .is_err()
+        );
         let accounting = accounting.lock().unwrap();
         assert_eq!(accounting.usage.input, 17);
         assert_eq!(accounting.usage.output, 9);
@@ -888,13 +1050,22 @@ mod tests {
         request.pricing = crate::usage::anthropic_pricing(&request.model).unwrap();
         request.override_wire_cost = true;
         let accounting = Mutex::new(SummaryAccounting::default());
+        let cancel = AtomicBool::new(false);
+        let notify = tokio::sync::Notify::new();
         let mut expected = 0.0;
         for (input, cache_read, multiplier) in [
             (20_000, 40_000, 1.0),
             (20_000, 40_000, 1.0),
             (60_000, 40_001, 5.0),
         ] {
-            assert_eq!(request.attempt(&accounting).await.unwrap().0, "summary");
+            assert_eq!(
+                request
+                    .attempt(&accounting, &cancel, &notify)
+                    .await
+                    .unwrap()
+                    .0,
+                "summary"
+            );
             expected += request.pricing.estimate(Usage {
                 input,
                 cache_read,

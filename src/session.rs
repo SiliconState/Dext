@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead as _, Read as _, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::{
@@ -14,8 +14,13 @@ use crate::{
 };
 
 pub(crate) fn user_home_dir() -> PathBuf {
+    #[cfg(windows)]
     let home = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".to_string());
+    #[cfg(not(windows))]
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home)
 }
@@ -201,6 +206,41 @@ fn canonicalize_write_path(
     }
 }
 
+pub(crate) fn open_regular_file(path: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+    if !regular_session_metadata(&std::fs::symlink_metadata(path)?) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    open_checked_regular_file(path)
+}
+
+fn open_checked_regular_file(path: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !regular_session_metadata(&metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok((file, metadata))
+}
+
 fn read_file_bytes_with_limit(
     path: &Path,
     max_bytes: usize,
@@ -208,7 +248,7 @@ fn read_file_bytes_with_limit(
     label: &str,
 ) -> std::result::Result<(Vec<u8>, std::fs::Metadata), String> {
     let metadata = std::fs::symlink_metadata(path).map_err(|error| format!("{error}"))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if !regular_session_metadata(&metadata) {
         return Err(format!(
             "{} is not a regular file; expected a regular non-symlink file",
             path.display()
@@ -220,16 +260,8 @@ fn read_file_bytes_with_limit(
             path.display()
         ));
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(path).map_err(|error| format!("{error}"))?;
-    let opened = file.metadata().map_err(|error| format!("{error}"))?;
-    if !opened.is_file() || opened.len() > max_bytes as u64 {
+    let (mut file, opened) = open_checked_regular_file(path).map_err(|error| error.to_string())?;
+    if opened.len() > max_bytes as u64 {
         return Err(format!(
             "{} changed or exceeds the {label} {max_bytes} byte limit (input limit)",
             path.display()
@@ -375,29 +407,54 @@ pub(crate) fn project_latest_session_path(root: &Path) -> PathBuf {
 }
 
 pub(crate) fn latest_session_path(root: &Path) -> PathBuf {
-    let legacy = project_latest_session_path(root);
-    let mut newest: Option<(std::time::SystemTime, PathBuf)> = legacy
-        .metadata()
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .map(|modified| (modified, legacy.clone()));
-
-    if let Ok(entries) = std::fs::read_dir(latest_sessions_dir(root)) {
-        for entry in entries.filter_map(|e| e.ok()) {
-            let path = entry.path().join(format!("{LATEST_SESSION_NAME}.jsonl"));
-            let Some(modified) = path.metadata().ok().and_then(|m| m.modified().ok()) else {
+    let dir = latest_sessions_dir(root);
+    let leaf = format!("{LATEST_SESSION_NAME}.jsonl");
+    let legacy = dir.join(&leaf);
+    let mut newest = session_file_modified(&legacy)
+        .flatten()
+        .map(|time| (time, legacy.clone()));
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
-            };
-            if newest
-                .as_ref()
-                .is_none_or(|(current, _)| modified >= *current)
-            {
-                newest = Some((modified, path));
             }
+            let path = entry.path().join(&leaf);
+            consider_latest_session(&mut newest, &path, session_file_modified(&path).flatten());
         }
     }
 
     newest.map(|(_, path)| path).unwrap_or(legacy)
+}
+
+/// Outer `None` means the path is not a discoverable file; inner `None` means no timestamp.
+pub(crate) fn session_file_modified(path: &Path) -> Option<Option<std::time::SystemTime>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    regular_session_metadata(&meta).then(|| meta.modified().ok())
+}
+
+pub(crate) fn consider_latest_session(
+    newest: &mut Option<(std::time::SystemTime, PathBuf)>,
+    path: &Path,
+    modified: Option<std::time::SystemTime>,
+) {
+    if let Some(time) = modified
+        && newest.as_ref().is_none_or(|(current, current_path)| {
+            if time != *current {
+                return time > *current;
+            }
+            // On ties, prefer a per-session autosave to the legacy project file.
+            match path
+                .components()
+                .count()
+                .cmp(&current_path.components().count())
+            {
+                std::cmp::Ordering::Equal => path < current_path.as_path(),
+                order => order.is_gt(),
+            }
+        })
+    {
+        *newest = Some((time, path.to_path_buf()));
+    }
 }
 
 pub(crate) fn session_latest_session_path(root: &Path, session_id: &str) -> PathBuf {
@@ -430,12 +487,17 @@ pub(crate) fn session_todo_path(root: &Path, session_id: &str) -> PathBuf {
 }
 
 fn temp_swap_path(path: &Path) -> PathBuf {
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("state");
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    path.with_file_name(format!(".{name}.tmp-{}-{stamp}", std::process::id()))
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(
+        ".dext-swap-{}-{stamp}-{sequence}",
+        std::process::id()
+    ))
 }
 
 #[cfg(windows)]
@@ -498,38 +560,46 @@ fn atomic_write_bytes_with_mode(
     {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = temp_swap_path(path);
-    let write_result = (|| -> io::Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            if secret {
-                options.mode(0o600);
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = secret;
-
-        let mut file = options.open(&tmp)?;
-        #[cfg(unix)]
-        if secret {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(data)?;
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions.clone())?;
-        }
-        file.sync_all()?;
-        drop(file);
-        replace_file_atomically(&tmp, path)
-    })();
-    if write_result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if secret {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    write_result
+    #[cfg(not(unix))]
+    let _ = secret;
+    for _ in 0..16 {
+        let tmp = temp_swap_path(path);
+        let mut file = match options.open(&tmp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let write_result = (move || -> io::Result<()> {
+            #[cfg(unix)]
+            if secret {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(data)?;
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions.clone())?;
+            }
+            file.sync_all()?;
+            drop(file);
+            Ok(())
+        })()
+        .and_then(|()| replace_file_atomically(&tmp, path));
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return write_result;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate session swap file",
+    ))
 }
 
 pub(crate) fn atomic_write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
@@ -904,26 +974,91 @@ fn lock_cleanup_registry() -> &'static Mutex<Vec<(PathBuf, String)>> {
     REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
+const TUI_ACTIVE: u8 = 1;
+const TUI_KEYBOARD_ENHANCED: u8 = 2;
+const TUI_ALTERNATE_SCREEN: u8 = 4;
+const TUI_SYNCHRONIZED_UPDATE: u8 = 8;
+static TUI_MODES: AtomicU8 = AtomicU8::new(0);
 
-pub(crate) fn set_tui_active(on: bool) {
-    TUI_ACTIVE.store(on, Ordering::SeqCst);
+pub(crate) fn mark_tui_active() {
+    TUI_MODES.fetch_or(TUI_ACTIVE, Ordering::SeqCst);
 }
 
-pub(crate) fn restore_terminal_if_tui() {
-    if TUI_ACTIVE.swap(false, Ordering::SeqCst) {
-        let _ = crossterm::terminal::disable_raw_mode();
-        let mut out = std::io::stdout();
-        let _ = crossterm::execute!(
-            out,
-            crossterm::event::DisableBracketedPaste,
-            crossterm::cursor::SetCursorStyle::DefaultUserShape,
-            crossterm::cursor::Show,
-            crossterm::cursor::MoveToColumn(0)
-        );
-        let _ = writeln!(out);
-        let _ = out.flush();
+pub(crate) fn mark_tui_keyboard_enhanced() {
+    TUI_MODES.fetch_or(TUI_KEYBOARD_ENHANCED, Ordering::SeqCst);
+}
+
+pub(crate) fn mark_tui_alternate_screen() {
+    TUI_MODES.fetch_or(TUI_ALTERNATE_SCREEN, Ordering::SeqCst);
+}
+
+pub(crate) fn leave_tui_alternate_screen() {
+    let modes = TUI_MODES.load(Ordering::SeqCst);
+    if modes & TUI_ALTERNATE_SCREEN == 0 {
+        return;
     }
+    let mut out = std::io::stdout();
+    if modes & TUI_SYNCHRONIZED_UPDATE != 0
+        && crossterm::execute!(out, crossterm::terminal::EndSynchronizedUpdate).is_ok()
+    {
+        mark_tui_synchronized_update(false);
+    }
+    if crossterm::execute!(out, crossterm::terminal::LeaveAlternateScreen).is_ok() {
+        TUI_MODES.fetch_and(!TUI_ALTERNATE_SCREEN, Ordering::SeqCst);
+    }
+    let _ = crossterm::execute!(out, crossterm::cursor::Show);
+}
+
+pub(crate) fn mark_tui_synchronized_update(active: bool) {
+    if active {
+        TUI_MODES.fetch_or(TUI_SYNCHRONIZED_UPDATE, Ordering::SeqCst);
+    } else {
+        TUI_MODES.fetch_and(!TUI_SYNCHRONIZED_UPDATE, Ordering::SeqCst);
+    }
+}
+
+fn restore_tui_output(mut out: impl Write, modes: u8) {
+    if modes & TUI_SYNCHRONIZED_UPDATE != 0 {
+        let _ = crossterm::execute!(out, crossterm::terminal::EndSynchronizedUpdate);
+    }
+    if modes & TUI_ALTERNATE_SCREEN != 0 {
+        let _ = crossterm::execute!(out, crossterm::terminal::LeaveAlternateScreen);
+    }
+    // The keyboard protocol has separate stacks for the main and alternate screens.
+    if modes & TUI_KEYBOARD_ENHANCED != 0 {
+        let _ = crossterm::execute!(out, crossterm::event::PopKeyboardEnhancementFlags);
+    }
+    let _ = crossterm::execute!(
+        out,
+        crossterm::event::DisableBracketedPaste,
+        crossterm::style::SetAttribute(crossterm::style::Attribute::Reset),
+        crossterm::cursor::SetCursorStyle::DefaultUserShape,
+        crossterm::cursor::Show,
+        crossterm::cursor::MoveToColumn(0)
+    );
+    let _ = writeln!(out);
+    let _ = out.flush();
+}
+
+pub(crate) fn restore_tui_modes() {
+    let modes = TUI_MODES.swap(0, Ordering::SeqCst);
+    if modes & TUI_ACTIVE != 0 {
+        restore_tui_output(std::io::stdout(), modes);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn terminal_cleanup_leaves_alternate_screen_before_popping_main_keyboard_mode() {
+    let mut output = Vec::new();
+    restore_tui_output(
+        &mut output,
+        TUI_ACTIVE | TUI_ALTERNATE_SCREEN | TUI_KEYBOARD_ENHANCED,
+    );
+    assert!(output.starts_with(b"\x1b[?1049l\x1b[<1u"));
+    output.clear();
+    restore_tui_output(&mut output, TUI_ACTIVE);
+    assert!(!output.windows(5).any(|bytes| bytes == b"\x1b[<1u"));
 }
 
 fn remove_lock_file_and_empty_parent(path: &Path) -> bool {
@@ -1026,12 +1161,58 @@ impl SessionStateLock {
 
     fn write_record(path: &Path, record: &SessionStateLockRecord) -> Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if let Some(container) = parent.parent() {
+                std::fs::create_dir_all(container)?;
+            }
+            let builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            let builder = {
+                use std::os::unix::fs::DirBuilderExt as _;
+                let mut builder = builder;
+                builder.mode(0o700);
+                builder
+            };
+            match builder.create(parent) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+            if !std::fs::symlink_metadata(parent)?.is_dir() {
+                anyhow::bail!(
+                    "session state path is not a real directory: {}",
+                    parent.display()
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{
+                    MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+                };
+                let dir = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(parent)?;
+                let metadata = dir.metadata()?;
+                if metadata.uid() != unsafe { libc::geteuid() } {
+                    anyhow::bail!(
+                        "session state directory must be owned by the current user: {}",
+                        parent.display()
+                    );
+                }
+                if metadata.mode() & 0o777 != 0o700 {
+                    dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+                }
+            }
         }
         let data = serde_json::to_vec(record)?;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options
             .open(path)
             .with_context(|| format!("creating session state lock {}", path.display()))?;
         let write_result = file.write_all(&data).and_then(|_| file.sync_all());
@@ -1151,33 +1332,18 @@ pub(crate) struct SessionRecord {
     pub(crate) path: PathBuf,
 }
 
-pub(crate) fn list_session_records_for_dir(dir: &Path) -> Result<Vec<SessionRecord>> {
-    if !dir.exists() {
-        return Ok(vec![]);
+pub(crate) fn named_session_record(path: PathBuf) -> Option<SessionRecord> {
+    if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+        return None;
     }
-    let mut records: Vec<SessionRecord> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let path = e.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-                return None;
-            }
-            let name = path.file_stem()?.to_str()?;
-            if name == LATEST_SESSION_NAME {
-                return None;
-            }
-            Some(SessionRecord {
-                name: name.to_string(),
-                path,
-            })
-        })
-        .collect();
-    records.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(records)
-}
-
-pub(crate) fn list_session_records_for_root(root: &Path) -> Result<Vec<SessionRecord>> {
-    list_session_records_for_dir(&named_sessions_dir_for_root(root))
+    let name = path.file_stem()?.to_str()?;
+    if name == LATEST_SESSION_NAME || session_file_modified(&path).is_none() {
+        return None;
+    }
+    Some(SessionRecord {
+        name: name.to_string(),
+        path,
+    })
 }
 
 pub(crate) fn render_limited_csv(
@@ -1227,6 +1393,30 @@ pub(crate) fn render_limited_lines(
 }
 
 pub(crate) const SESSION_HEADER_MAX_BYTES: usize = 256 * 1024;
+
+fn regular_session_metadata(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return false;
+        }
+    }
+    meta.is_file()
+}
+
+pub(crate) fn open_session_file(path: &Path) -> Result<std::fs::File> {
+    match open_regular_file(path) {
+        Ok((file, _)) => Ok(file),
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+            anyhow::bail!("session path is not a regular file: {}", path.display());
+        }
+        Err(error) => Err(error).with_context(|| format!("opening session {}", path.display())),
+    }
+}
 
 pub(crate) fn read_session_header_line<R: io::BufRead>(
     reader: &mut R,

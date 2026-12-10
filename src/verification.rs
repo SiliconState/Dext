@@ -33,60 +33,35 @@ pub(crate) struct CommandSpec {
 #[serde(default)]
 pub(crate) struct CodeLoopState {
     pub(crate) mutation_sequence: u64,
-    focused_verifications: u32,
-    full_verifications: u32,
-    recent_actions: Vec<String>,
 }
 
 impl CodeLoopState {
-    pub(crate) fn guard(&self, next: &str) -> Option<String> {
-        let start = self
-            .recent_actions
-            .iter()
-            .rposition(|action| action == "R")
-            .map_or(0, |index| index + 1);
-        let mut actions = self.recent_actions[start..]
-            .iter()
-            .rev()
-            .take(5)
-            .rev()
-            .cloned()
-            .collect::<Vec<_>>();
-        actions.push(next.to_string());
-        let alternating = actions.len() == 6
-            && actions
-                .windows(2)
-                .all(|pair| (pair[0] == "M") != (pair[1] == "M"));
-        alternating.then(|| {
-            "coding loop guard: three edit/verification cycles repeated without a strategy checkpoint. PIVOT REQUIRED — inspect the focused diff, consolidate the next edit batch, and change approach before running more mutations or verification.".to_string()
-        })
-    }
-
     pub(crate) fn note_mutation(&mut self) {
         self.mutation_sequence = self.mutation_sequence.saturating_add(1);
-        self.note("M");
     }
+}
 
-    pub(crate) fn note_verification(&mut self, scope: &str) {
-        if scope == "full" {
-            self.full_verifications = self.full_verifications.saturating_add(1);
-            self.note("F");
-        } else {
-            self.focused_verifications = self.focused_verifications.saturating_add(1);
-            self.note("V");
-        }
-    }
-
-    pub(crate) fn note_review(&mut self) {
-        self.note("R");
-    }
-
-    fn note(&mut self, action: &str) {
-        self.recent_actions.push(action.to_string());
-        if self.recent_actions.len() > 16 {
-            self.recent_actions.remove(0);
-        }
-    }
+pub(crate) fn repeated_unchanged_failure(
+    records: &[VerificationRecord],
+    spec: &CommandSpec,
+    fingerprint: &str,
+) -> bool {
+    let now = crate::unix_timestamp_secs();
+    records
+        .iter()
+        .rev()
+        .take(3)
+        .filter(|record| {
+            record.evidence_version == EVIDENCE_VERSION
+                && record.runtime_id == runtime_id()
+                && record.reusable
+                && record.workspace_fingerprint == fingerprint
+                && record.command_key == spec.key
+                && record.status == "failed"
+                && evidence_is_fresh(record.completed_at_secs, now)
+        })
+        .count()
+        == 3
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -338,6 +313,9 @@ pub(crate) fn workspace_fingerprint_for_tool(
     extra_env: &[(String, String)],
     execution_profile: &str,
 ) -> Option<String> {
+    if crate::tool_children_inherit_credentials() {
+        return None;
+    }
     let command_root = std::fs::canonicalize(root).ok()?;
     if !command_root.is_dir() {
         return None;
@@ -345,7 +323,6 @@ pub(crate) fn workspace_fingerprint_for_tool(
     let top = git_toplevel(&command_root)?;
     let head = crate::run_internal_git_command(&top, &["rev-parse", "--verify", "HEAD"]).ok()?;
     let raw = crate::run_internal_git_command(&top, &["diff", "--raw", "-z", "HEAD", "--"]).ok()?;
-    let tracked = crate::run_internal_git_command(&top, &["ls-files", "-z"]).ok()?;
     let index = crate::run_internal_git_command(&top, &["ls-files", "--stage", "-z"]).ok()?;
     let untracked = crate::run_internal_git_command(
         &top,
@@ -353,28 +330,29 @@ pub(crate) fn workspace_fingerprint_for_tool(
     )
     .ok()?;
     let ignored_build_inputs = if is_dext_package(&top) {
-        crate::run_internal_git_command(
-            &top,
-            &[
-                "ls-files",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "-z",
-                "--",
-                ".",
-                ":(exclude)target/**",
-                ":(exclude).dext/**",
-                ":(exclude).auto/**",
-            ],
+        Some(
+            crate::run_internal_git_command(
+                &top,
+                &[
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "-z",
+                    "--",
+                    ".",
+                    ":(exclude)target/**",
+                    ":(exclude).dext/**",
+                    ":(exclude).auto/**",
+                ],
+            )
+            .ok()?,
         )
-        .ok()
     } else {
         None
     };
     if !head.success()
         || !raw.success()
-        || !tracked.success()
         || !index.success()
         || !untracked.success()
         || ignored_build_inputs
@@ -384,7 +362,15 @@ pub(crate) fn workspace_fingerprint_for_tool(
         return None;
     }
 
-    let mut paths = nul_paths(&tracked.stdout)?;
+    let mut paths = index
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let tab = entry.iter().position(|&byte| byte == b'\t')?;
+            Some(PathBuf::from(std::str::from_utf8(&entry[tab + 1..]).ok()?))
+        })
+        .collect::<Option<Vec<_>>>()?;
     paths.extend(nul_paths(&untracked.stdout)?);
     if let Some(ignored) = ignored_build_inputs {
         paths.extend(nul_paths(&ignored.stdout)?.into_iter().filter(|path| {
@@ -447,10 +433,10 @@ pub(crate) fn workspace_fingerprint_for_tool(
             if total_bytes > FINGERPRINT_TOTAL_BYTES_MAX {
                 return None;
             }
-            hash_file(&mut hash, &path)?;
+            hash_file(&mut hash, &path, target.len())?;
         } else if metadata.is_file() {
             hash.update(b"file\0");
-            hash_file(&mut hash, &path)?;
+            hash_file(&mut hash, &path, metadata.len())?;
         } else {
             return None;
         }
@@ -459,13 +445,34 @@ pub(crate) fn workspace_fingerprint_for_tool(
     Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn hash_file(hash: &mut Sha256, path: &Path) -> Option<()> {
-    let mut file = File::open(path).ok()?;
+fn open_verification_input(path: &Path) -> Option<(File, std::fs::Metadata)> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    opened.is_file().then_some((file, opened))
+}
+
+fn hash_file(hash: &mut Sha256, path: &Path, expected_len: u64) -> Option<()> {
+    let (file, opened) = open_verification_input(path)?;
+    if opened.len() != expected_len {
+        return None;
+    }
+    // Bound the actual read, not just the size reported before opening.
+    let mut file = file.take(expected_len.checked_add(1)?);
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let read = file.read(&mut buffer).ok()?;
         if read == 0 {
-            return Some(());
+            return (file.limit() == 1).then_some(());
+        }
+        if file.limit() == 0 {
+            return None;
         }
         hash.update(&buffer[..read]);
     }
@@ -561,7 +568,7 @@ fn hash_external_build_inputs(hash: &mut Sha256, command_root: &Path) -> Option<
         }
         hash.update(target.len().to_le_bytes());
         hash_file_mode(hash, &target);
-        hash_file(hash, &path)?;
+        hash_file(hash, &path, target.len())?;
     }
     Some(())
 }
@@ -593,18 +600,29 @@ pub(crate) fn is_git_toplevel(root: &Path) -> bool {
 pub(crate) fn dext_package_status(root: &Path) -> Option<bool> {
     let root = std::fs::canonicalize(root).ok()?;
     let manifest_path = root.join("Cargo.toml");
-    let metadata = std::fs::metadata(&manifest_path).ok()?;
-    if !metadata.is_file() || metadata.len() > DEXT_MANIFEST_MAX_BYTES {
+    if !std::fs::metadata(&manifest_path).ok()?.is_file() {
         return None;
     }
-    let text = std::fs::read_to_string(manifest_path).ok()?;
-    text.parse::<toml_edit::Document<String>>()
-        .ok()
-        .and_then(|manifest| {
-            manifest["package"]["name"]
-                .as_str()
-                .map(|name| name == "dext")
-        })
+    let (file, opened) = open_verification_input(&manifest_path)?;
+    let text = read_cargo_manifest(file, opened.len())?;
+    let manifest = text.parse::<toml_edit::Document<String>>().ok()?;
+    // A virtual workspace has no root package. An install targeting it can
+    // still select a workspace member, so the target's identity is unknown.
+    let name = manifest
+        .get("package")?
+        .as_table_like()?
+        .get("name")?
+        .as_str()?;
+    Some(name == "dext")
+}
+
+fn read_cargo_manifest(file: impl Read, expected_len: u64) -> Option<String> {
+    if expected_len > DEXT_MANIFEST_MAX_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    let read = file.take(expected_len + 1).read_to_string(&mut text).ok()?;
+    (read as u64 == expected_len).then_some(text)
 }
 
 pub(crate) fn is_dext_package(root: &Path) -> bool {
@@ -713,6 +731,31 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn churn_requires_consecutive_failures_of_the_same_target_at_unchanged_bytes() {
+        let spec = classify("cargo test example_a").unwrap();
+        let other = classify("cargo test example_b").unwrap();
+        let record = VerificationRecord {
+            evidence_version: EVIDENCE_VERSION,
+            status: "failed".into(),
+            command_key: spec.key.clone(),
+            workspace_fingerprint: "original".into(),
+            ..Default::default()
+        };
+        let records = [record.clone(), record.clone(), record];
+        assert!(!repeated_unchanged_failure(
+            &records[..2],
+            &spec,
+            "original"
+        ));
+        assert!(repeated_unchanged_failure(&records, &spec, "original"));
+        assert!(!repeated_unchanged_failure(&records, &other, "original"));
+        assert!(!repeated_unchanged_failure(&records, &spec, "changed"));
+        let mut records = records;
+        records[2].status = "passed".into();
+        assert!(!repeated_unchanged_failure(&records, &spec, "original"));
     }
 
     #[test]
@@ -861,6 +904,20 @@ mod tests {
             "workspace-unavailable"
         );
         assert_eq!(evidence_status(false, Some("a"), Some("a")), "failed");
+    }
+
+    #[test]
+    fn verification_hash_rejects_size_changes_and_nonregular_files() {
+        let root = crate::main_tests::temp_test_dir("verification-hash-size");
+        let path = root.join("file");
+        std::fs::write(&path, b"abc").unwrap();
+        let mut hash = Sha256::new();
+        assert!(hash_file(&mut hash, &path, 2).is_none());
+        assert!(hash_file(&mut hash, &path, 4).is_none());
+        assert!(hash_file(&mut hash, &root, 0).is_none());
+        assert!(hash_file(&mut hash, &path, 3).is_some());
+        assert_eq!(hash.finalize(), Sha256::digest(b"abc"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1084,6 +1141,89 @@ mod tests {
             workspace_fingerprint(&second)
         );
         std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn virtual_cargo_workspace_gets_verification_fingerprint_without_a_root_package() {
+        let _guard = crate::test_env_lock();
+        use crate::main_tests::git_ok;
+        let root = crate::main_tests::temp_test_dir("virtual-cargo-workspace");
+        let _cleanup = crate::main_tests::RemoveDirOnDrop(root.clone());
+        git_ok(&root, &["init", "-q"]);
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"cli\"]\nresolver = \"2\"\n[workspace.package]\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("cli/src")).unwrap();
+        std::fs::write(
+            root.join("cli/Cargo.toml"),
+            "[package]\nname = \"dext\"\nversion.workspace = true\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("cli/src/main.rs"), "fn main() {}\n").unwrap();
+        git_ok(&root, &["add", "Cargo.toml", "cli"]);
+        git_ok(
+            &root,
+            &[
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=.",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+
+        assert_eq!(dext_package_status(&root), None);
+        assert!(!is_dext_checkout(&root));
+        assert!(is_dext_package(&root.join("cli")));
+        assert!(workspace_fingerprint(&root).is_some());
+        // A virtual root does not identify the package selected for an install.
+        assert!(crate::tool_round::command_installs_dext(
+            "cargo install --path . dext",
+            &root
+        ));
+    }
+
+    #[test]
+    fn cargo_manifest_read_rejects_growth_truncation_and_invalid_utf8() {
+        let mut input = b"abcdef".as_slice();
+        assert_eq!(read_cargo_manifest(&mut input, 3), None);
+        assert_eq!(input, b"ef", "read at most one extra byte");
+        assert_eq!(read_cargo_manifest(b"ab".as_slice(), 3), None);
+        assert_eq!(read_cargo_manifest([0xff].as_slice(), 1), None);
+        assert_eq!(
+            read_cargo_manifest(b"abc".as_slice(), 3).as_deref(),
+            Some("abc")
+        );
+    }
+
+    #[test]
+    fn incomplete_or_invalid_package_identity_is_unknown() {
+        let root = crate::main_tests::temp_test_dir("unknown-cargo-package");
+        let _cleanup = crate::main_tests::RemoveDirOnDrop(root.clone());
+        assert_eq!(dext_package_status(&root), None);
+        for manifest in [
+            "",
+            "[package]\nversion = '0.1.0'\n",
+            "package = 'dext'\n",
+            "[package]\nname = 1\n",
+            "[package.name]\nworkspace = true\n",
+            "[package\nname = 'dext'\n",
+        ] {
+            std::fs::write(root.join("Cargo.toml"), manifest).unwrap();
+            assert_eq!(dext_package_status(&root), None, "{manifest:?}");
+        }
+        let mut oversized = b"[package]\nname = 'dext'\n#".to_vec();
+        oversized.resize(DEXT_MANIFEST_MAX_BYTES as usize + 1, b'x');
+        std::fs::write(root.join("Cargo.toml"), oversized).unwrap();
+        assert_eq!(dext_package_status(&root), None);
     }
 
     #[test]

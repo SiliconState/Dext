@@ -210,6 +210,12 @@ fn toolchain_write_roots() -> Vec<PathBuf> {
         ".cache/node-gyp",
         ".cache/pnpm",
         ".cache/yarn",
+        ".cargo/.package-cache",
+        ".cargo/.package-cache-mutate",
+        ".cargo/.global-cache",
+        ".cargo/.global-cache-journal",
+        ".cargo/.global-cache-shm",
+        ".cargo/.global-cache-wal",
         ".cargo/git",
         ".cargo/registry",
         ".npm/_cacache",
@@ -233,23 +239,23 @@ fn toolchain_write_roots() -> Vec<PathBuf> {
     .collect()
 }
 
-fn canonical_home_subpath(path: &Path, home: &Path) -> Option<PathBuf> {
+fn canonical_home_subpath(path: &Path, home: &Path, canonical_home: &Path) -> Option<PathBuf> {
     let relative = path.strip_prefix(home).ok()?;
     if relative.as_os_str().is_empty() {
         return None;
     }
-    let canonical_home = std::fs::canonicalize(home).ok()?;
     let canonical = std::fs::canonicalize(path).ok()?;
     (canonical == canonical_home.join(relative)).then_some(canonical)
 }
 
 fn existing_safe_roots(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     let home = sandbox_home_dir();
+    let canonical_home = std::fs::canonicalize(&home).ok();
     let mut roots = paths
         .into_iter()
         .filter_map(|path| {
             if path.starts_with(&home) {
-                canonical_home_subpath(&path, &home)
+                canonical_home_subpath(&path, &home, canonical_home.as_deref()?)
             } else {
                 std::fs::canonicalize(path).ok()
             }
