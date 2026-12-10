@@ -14014,7 +14014,6 @@ mod tests {
     #[test]
     fn terminal_owner_restores_before_reporting_failures() {
         use std::os::fd::{FromRawFd, OwnedFd};
-        use std::os::unix::net::UnixStream;
         use std::os::unix::process::CommandExt as _;
         use std::process::{Command, Stdio};
 
@@ -14094,7 +14093,10 @@ mod tests {
         ] {
             let home = crate::main_tests::temp_test_dir("terminal-panic-home");
             let _cleanup = crate::main_tests::RemoveDirOnDrop(home.clone());
-            let (mut read, write) = UnixStream::pair().unwrap();
+            // A regular file preserves stdout/stderr ordering without waiting
+            // for socket EOF, which a concurrent test's child can delay.
+            let output_path = home.join("terminal-output.log");
+            let output = std::fs::File::create(&output_path).unwrap();
             let mut master = -1;
             let mut slave = -1;
             assert_eq!(
@@ -14122,8 +14124,8 @@ mod tests {
                 .env("DEXT_HOME", &home)
                 .env("DEXT_KEYBOARD_ENHANCEMENT", "1")
                 .stdin(Stdio::from(slave))
-                .stdout(Stdio::from(OwnedFd::from(write.try_clone().unwrap())))
-                .stderr(Stdio::from(OwnedFd::from(write)));
+                .stdout(Stdio::from(output.try_clone().unwrap()))
+                .stderr(Stdio::from(output));
             unsafe {
                 command.pre_exec(|| {
                     if libc::setsid() == -1
@@ -14149,12 +14151,7 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             };
-            use std::io::Read as _;
-            // Darwin does not support SO_RCVTIMEO on these local sockets. The
-            // reaped child owned the only writer, so drain without blocking.
-            read.set_nonblocking(true).unwrap();
-            let mut output = String::new();
-            read.read_to_string(&mut output).unwrap();
+            let output = std::fs::read_to_string(output_path).unwrap();
             assert_eq!(status.code(), Some(code), "{mode}: {output:?}");
             let after = |needle| {
                 output
