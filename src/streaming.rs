@@ -21,7 +21,8 @@ pub(crate) fn sse_event_cap(contract: RequestContract) -> usize {
     match contract {
         RequestContract::AnthropicMessages
         | RequestContract::OpenAiResponses
-        | RequestContract::ChatGptResponses => crate::PROVIDER_JSON_BODY_CAP,
+        | RequestContract::ChatGptResponses
+        | RequestContract::AcpStdio => crate::PROVIDER_JSON_BODY_CAP,
         RequestContract::OpenAiChatCompletions => 256_000,
     }
 }
@@ -54,6 +55,7 @@ enum ProviderState {
     Anthropic(AnthropicState),
     OpenAi(OpenAiState),
     ChatGpt(Box<ChatGptState>),
+    AcpUnsupported,
 }
 
 #[derive(Default)]
@@ -286,6 +288,7 @@ impl ProviderStreamParser {
             RequestContract::OpenAiResponses | RequestContract::ChatGptResponses => {
                 ProviderState::ChatGpt(Box::default())
             }
+            RequestContract::AcpStdio => ProviderState::AcpUnsupported,
         };
         Self { contract, state }
     }
@@ -303,6 +306,11 @@ impl ProviderStreamParser {
             ProviderState::Anthropic(state) => parse_anthropic_frame(contract, state, frame),
             ProviderState::OpenAi(state) => parse_openai_frame(contract, state, frame),
             ProviderState::ChatGpt(state) => parse_chatgpt_frame(contract, state, frame),
+            ProviderState::AcpUnsupported => Err(protocol_error(
+                contract,
+                "acp",
+                "ACP stdio transport does not use SSE framing",
+            )),
         }
     }
 
@@ -311,6 +319,7 @@ impl ProviderStreamParser {
             ProviderState::Anthropic(state) => state.usage,
             ProviderState::OpenAi(state) => state.usage,
             ProviderState::ChatGpt(state) => state.usage,
+            ProviderState::AcpUnsupported => Usage::default(),
         }
     }
 
@@ -319,6 +328,11 @@ impl ProviderStreamParser {
             ProviderState::Anthropic(state) => finish_anthropic(self.contract, state),
             ProviderState::OpenAi(state) => finish_openai(self.contract, state),
             ProviderState::ChatGpt(state) => finish_chatgpt(self.contract, *state),
+            ProviderState::AcpUnsupported => Err(protocol_error(
+                self.contract,
+                "acp",
+                "ACP stdio transport does not use SSE framing",
+            )),
         }
     }
 }
@@ -944,14 +958,19 @@ fn parse_anthropic_frame(
                 state.stop_reason = Some(reason);
             }
             if let Some(usage) = data_object.get("usage") {
-                object(contract, event, usage, "usage")?;
+                let usage_obj = object(contract, event, usage, "usage")?;
                 let parsed = Usage::parse(usage);
                 if parsed.output > 0 {
                     state.usage.output = parsed.output;
                 }
-                if parsed.input > 0 || parsed.cache_create > 0 || parsed.cache_read > 0 {
+                if parsed.input > 0 {
                     state.usage.input = parsed.input;
+                }
+                if usage_obj.contains_key("cache_creation_input_tokens") || parsed.cache_create > 0
+                {
                     state.usage.cache_create = parsed.cache_create;
+                }
+                if usage_obj.contains_key("cache_read_input_tokens") || parsed.cache_read > 0 {
                     state.usage.cache_read = parsed.cache_read;
                 }
                 if parsed.cost_usd.is_some() {

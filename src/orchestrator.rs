@@ -38,7 +38,6 @@ pub(crate) struct ExternalOutcomeInput<'a> {
     pub(crate) hosts: &'a [String],
     pub(crate) cache_key: Option<&'a str>,
     pub(crate) bash_similarity_key: Option<&'a str>,
-    pub(crate) command: Option<&'a str>,
     pub(crate) content: &'a mut String,
     pub(crate) is_error: Option<bool>,
 }
@@ -371,12 +370,7 @@ impl TurnRuntimeState {
         }
 
         if let Some(sim_key) = input.bash_similarity_key {
-            let productive = ok
-                && !auth_failure
-                && (input.content.trim().chars().count() >= 80
-                    || input
-                        .command
-                        .is_some_and(is_safe_repeated_validation_command));
+            let productive = ok && !auth_failure;
             self.bash_attempt_history
                 .push((sim_key.to_string(), productive, self.mutation_epoch));
             if self.bash_attempt_history.len() > 64 {
@@ -883,11 +877,14 @@ impl ObjectiveTracker {
         }) {
             checkpoints.push("run verification checks".to_string());
         }
-        if any_word_starts_with(&words, &["log", "document"]) {
+        if words.iter().enumerate().any(|(index, word)| {
+            matches!(*word, "log" | "logging" | "document" | "documenting")
+                && non_negated_at(&words, index)
+        }) {
             checkpoints.push("log decisions and follow-up improvements".to_string());
         }
 
-        if checkpoints.is_empty() {
+        if checkpoints.is_empty() && plan_execution_requested {
             checkpoints.push("deliver requested outcome with verifiable steps".to_string());
         }
 
@@ -935,6 +932,12 @@ impl ObjectiveTracker {
     }
 
     pub(crate) fn assess_history(&self, history: &[crate::Message]) -> ObjectiveCoverage {
+        if self.checkpoints.is_empty() {
+            return ObjectiveCoverage {
+                satisfied: Vec::new(),
+                unresolved: Vec::new(),
+            };
+        }
         let evidence = gather_objective_evidence(history);
         let mut satisfied = Vec::new();
         let mut unresolved = Vec::new();
@@ -1015,7 +1018,10 @@ fn gather_objective_evidence(history: &[crate::Message]) -> ObjectiveEvidence {
                     }
                     let succeeded = !is_error.unwrap_or(false)
                         && status.is_none_or(|status| {
-                            !matches!(status, "error" | "failed" | "denied" | "interrupted")
+                            !matches!(
+                                status,
+                                "error" | "failed" | "denied" | "interrupted" | "unchanged"
+                            )
                         });
                     if !succeeded {
                         continue;
@@ -1560,45 +1566,6 @@ pub(crate) fn dedupe_cache_short_circuit(
     ))
 }
 
-pub(crate) fn is_safe_repeated_validation_command(command: &str) -> bool {
-    let normalized = command
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("set "))
-        .collect::<Vec<_>>()
-        .join(" && ")
-        .to_ascii_lowercase();
-    let normalized = normalized.trim();
-    matches!(
-        normalized,
-        "git status --short" | "git diff --check" | "cargo fmt --check"
-    ) || [
-        "cargo test",
-        "cargo nextest",
-        "cargo build",
-        "cargo check",
-        "cargo clippy",
-        "cargo install",
-    ]
-    .iter()
-    .any(|prefix| normalized == *prefix || normalized.starts_with(&format!("{prefix} ")))
-}
-
-fn primary_bash_similarity_line(command: &str) -> &str {
-    command
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("set "))
-        .or_else(|| {
-            command
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty() && !line.starts_with('#'))
-        })
-        .or_else(|| command.lines().map(str::trim).find(|line| !line.is_empty()))
-        .unwrap_or(command)
-}
-
 fn normalize_tool_failure_key(tool_name: &str, error_summary: &str) -> String {
     let normalized_error: String = error_summary
         .split_whitespace()
@@ -1610,7 +1577,23 @@ fn normalize_tool_failure_key(tool_name: &str, error_summary: &str) -> String {
 }
 
 pub(crate) fn normalize_bash_similarity_key(command: &str) -> String {
-    let primary = primary_bash_similarity_line(command);
+    let command = command.trim_start_matches(|ch: char| ch.is_whitespace());
+    let mut executable = command;
+    while executable.starts_with('#') {
+        executable = executable
+            .split_once('\n')
+            .map_or("", |(_, rest)| rest.trim_start());
+    }
+    let executable = executable
+        .strip_prefix("set -euo pipefail\n")
+        .unwrap_or(executable)
+        .trim();
+    // Script whitespace, arguments and line order can all affect behavior.
+    // Treat complex commands as exact matches instead of guessing similarity.
+    if executable.contains(['\n', '\r']) || executable.contains("<<") {
+        return format!("script:{}", crate::sha256_hex_str(executable));
+    }
+    let primary = executable;
 
     let tokens: Vec<String> = primary
         .split_whitespace()
@@ -1623,7 +1606,6 @@ pub(crate) fn normalize_bash_similarity_key(command: &str) -> String {
                 tok.to_ascii_lowercase()
             }
         })
-        .take(24)
         .collect();
 
     tokens.join(" ")
@@ -1633,7 +1615,7 @@ pub(crate) fn commands_similar(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    if a.is_empty() || b.is_empty() {
+    if a.is_empty() || b.is_empty() || a.starts_with("script:") || b.starts_with("script:") {
         return false;
     }
     let ta: HashSet<&str> = a.split_whitespace().collect();
@@ -2025,10 +2007,7 @@ mod tests {
         let commitment =
             ObjectiveTracker::from_user_prompt("summarize the team's commitment risks");
         assert!(!commitment.apply_fixes_allowed());
-        assert_eq!(
-            commitment.checkpoints,
-            vec!["deliver requested outcome with verifiable steps".to_string()]
-        );
+        assert!(commitment.checkpoints.is_empty());
 
         let factual = ObjectiveTracker::from_user_prompt("it did IPO, this verifiable info");
         assert!(
@@ -2756,7 +2735,6 @@ mod tests {
             hosts: &hosts,
             cache_key: None,
             bash_similarity_key: None,
-            command: Some("curl https://api.example.com/items/1"),
             content: &mut probe,
             is_error: Some(false),
         });
@@ -2772,7 +2750,6 @@ mod tests {
             hosts: &hosts,
             cache_key: None,
             bash_similarity_key: Some("curl <url>"),
-            command: None,
             content: &mut first,
             is_error: Some(true),
         });
@@ -2782,7 +2759,6 @@ mod tests {
             hosts: &hosts,
             cache_key: None,
             bash_similarity_key: Some("curl <url>"),
-            command: None,
             content: &mut second,
             is_error: Some(true),
         });
@@ -2792,7 +2768,6 @@ mod tests {
             hosts: &hosts,
             cache_key: None,
             bash_similarity_key: Some("curl <url>"),
-            command: None,
             content: &mut third,
             is_error: Some(true),
         });
@@ -2814,7 +2789,6 @@ mod tests {
             hosts: &hosts,
             cache_key: Some("cache-key"),
             bash_similarity_key: Some("curl one"),
-            command: None,
             content: &mut first,
             is_error: Some(true),
         });
@@ -2828,7 +2802,6 @@ mod tests {
             hosts: &hosts,
             cache_key: Some("cache-key-2"),
             bash_similarity_key: Some("curl two"),
-            command: None,
             content: &mut second,
             is_error: Some(true),
         });
@@ -2853,7 +2826,6 @@ mod tests {
                 hosts: &[],
                 cache_key: None,
                 bash_similarity_key: Some("git diff --check"),
-                command: Some("git diff --check"),
                 content: &mut output,
                 is_error: Some(false),
             });
@@ -2874,7 +2846,6 @@ mod tests {
                 hosts: &[],
                 cache_key: None,
                 bash_similarity_key: Some("set -euo pipefail cargo test --release"),
-                command: Some("./verify-release.sh"),
                 content: &mut output,
                 is_error: Some(true),
             });
@@ -3125,6 +3096,34 @@ mod tests {
     }
 
     #[test]
+    fn literal_replies_and_login_do_not_gain_checkpoints() {
+        for prompt in ["Reply with exactly: DEXT_AGY_OK", "explain the login logic"] {
+            let objective = ObjectiveTracker::from_user_prompt(prompt);
+            assert!(
+                objective.checkpoints.is_empty(),
+                "{}",
+                objective.display_line()
+            );
+        }
+        assert_eq!(
+            ObjectiveTracker::from_user_prompt("Log the outcome")
+                .checkpoints
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn bash_similarity_keeps_heredoc_bodies_distinct() {
+        let a = "python3 - <<'PY'\nprint('one')\nPY";
+        let b = "python3 - <<'PY'\nprint('two')\nPY";
+        let a = normalize_bash_similarity_key(a);
+        let b = normalize_bash_similarity_key(b);
+        assert!(commands_similar(&a, &a));
+        assert!(!commands_similar(&a, &b));
+    }
+
+    #[test]
     fn bash_similarity_key_ignores_comments_and_urls() {
         let a = normalize_bash_similarity_key(
             "# attempt one\ncurl -s https://api.one.example.com/v1/items | jq '.items[] | .id'",
@@ -3135,12 +3134,6 @@ mod tests {
         let cargo =
             normalize_bash_similarity_key("set -euo pipefail\ncargo test --release --quiet");
         assert_eq!(cargo, "cargo test --release --quiet");
-        assert!(is_safe_repeated_validation_command(
-            "set -euo pipefail\ncargo build --release"
-        ));
-        assert!(is_safe_repeated_validation_command(
-            "set -euo pipefail\ncargo install --path . --force"
-        ));
         assert!(
             commands_similar(&a, &b),
             "expected near-duplicate bash fallback commands to be similar"

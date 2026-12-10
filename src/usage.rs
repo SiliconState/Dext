@@ -309,6 +309,7 @@ pub(crate) fn usage_pricing_default_for(
             "openai" | "chatgpt" => openai_pricing(&model).unwrap_or_default(),
             "anthropic" | "glm" => anthropic_pricing(&model).unwrap_or_default(),
             "deepseek" => deepseek_pricing(&model).unwrap_or_default(),
+            "kimi" | "agy" => UsagePricing::zero(),
             _ if api_provider == ApiProvider::Anthropic => {
                 anthropic_pricing(&model).unwrap_or_default()
             }

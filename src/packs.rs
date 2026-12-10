@@ -1035,47 +1035,38 @@ fn normalized_words(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn is_pack_information_request(text: &str) -> bool {
+    text.starts_with("how ") || text.contains("what is ") || text.contains("explain ")
+}
+
 fn has_invocation_pattern(text: &str, name: &str) -> bool {
-    if !text.contains(name) {
-        return false;
-    }
-    let starts = [
-        format!("run {name}"),
-        format!("use {name}"),
-        format!("start {name}"),
-        format!("launch {name}"),
-        format!("invoke {name}"),
-        format!("execute {name}"),
-        format!("apply {name}"),
+    const VERBS: &[&str] = &[
+        "run", "use", "start", "launch", "invoke", "execute", "apply",
     ];
-    if starts.iter().any(|s| text.starts_with(s)) {
-        return true;
-    }
-    let patterns = [
-        format!("run {name} "),
-        format!("use {name} "),
-        format!("start {name} "),
-        format!("launch {name} "),
-        format!("invoke {name} "),
-        format!("execute {name} "),
-        format!("apply {name} "),
-        format!("run the {name} pack"),
-        format!("use the {name} pack"),
-        format!("start the {name} pack"),
-        format!("launch the {name} pack"),
-        format!("invoke the {name} pack"),
-        format!("execute the {name} pack"),
-        format!("run pack {name}"),
-        format!("use pack {name}"),
-        format!("run the pack {name}"),
-        format!("use the pack {name}"),
-    ];
-    patterns.iter().any(|p| text.contains(p))
+    let word_char = |ch: char| ch.is_alphanumeric() || matches!(ch, '-' | '_');
+    VERBS.iter().any(|verb| {
+        [
+            format!("{verb} {name}"),
+            format!("{verb} the {name} pack"),
+            format!("{verb} pack {name}"),
+            format!("{verb} the pack {name}"),
+        ]
+        .iter()
+        .any(|phrase| {
+            text.match_indices(phrase).any(|(start, matched)| {
+                !text[..start].chars().next_back().is_some_and(word_char)
+                    && !text[start + matched.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(word_char)
+            })
+        })
+    })
 }
 
 pub(crate) fn project_pack_invocation_requested(root: &Path, user_input: &str) -> bool {
     let text = normalized_words(user_input);
-    if text.contains("what is ") || text.contains("explain ") {
+    if is_pack_information_request(&text) {
         return false;
     }
     candidate_pack_dirs(root)
@@ -1095,7 +1086,7 @@ pub(crate) fn infer_pack_invocation_with_project(
     include_project: bool,
 ) -> Option<PackInvocation> {
     let text = normalized_words(user_input);
-    if text.contains("what is ") || text.contains("explain ") {
+    if is_pack_information_request(&text) {
         return None;
     }
     let mut packs = discover_packs_with_project(root, include_project);
@@ -1205,5 +1196,22 @@ mod tests {
                 .contains("directory-depth fork limit")
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod invocation_boundary_tests {
+    use super::has_invocation_pattern;
+
+    #[test]
+    fn requires_whole_verb_and_pack_name() {
+        assert!(has_invocation_pattern("please run demo.", "demo"));
+        assert!(has_invocation_pattern(
+            "use the demo pack, then report",
+            "demo"
+        ));
+        assert!(!has_invocation_pattern("rerun demo", "demo"));
+        assert!(!has_invocation_pattern("run demo-log", "demo"));
+        assert!(!has_invocation_pattern("run demoing", "demo"));
     }
 }

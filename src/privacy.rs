@@ -814,7 +814,10 @@ pub(crate) fn secret_assignment_value_spans(line: &str) -> Vec<(usize, usize)> {
             continue;
         }
         let quoted = quote.is_some();
-        if !quoted && unquoted_assignment_value_is_code(prefix, value) {
+        if !quoted
+            && (unquoted_assignment_value_is_code(prefix, value)
+                || (ch == ':' && is_generic_type_annotation(value)))
+        {
             continue;
         }
         spans.push((start, end));
@@ -834,6 +837,35 @@ pub(crate) fn unquoted_assignment_value_is_code(prefix: &str, value: &str) -> bo
         return true;
     }
     is_identifier(value) && declaration_keyword_precedes_key(prefix)
+}
+
+// Recognize a small set of common Rust/TypeScript type constructors without
+// exempting arbitrary colon-delimited values, quoted literals, or assignments.
+fn is_generic_type_annotation(value: &str) -> bool {
+    let Some((outer, inner)) = value
+        .strip_suffix('>')
+        .and_then(|value| value.split_once('<'))
+    else {
+        return false;
+    };
+    matches!(
+        outer,
+        "Option" | "Vec" | "Box" | "Arc" | "Rc" | "Array" | "ReadonlyArray" | "Promise"
+    ) && matches!(
+        inner,
+        "String"
+            | "string"
+            | "str"
+            | "&str"
+            | "bool"
+            | "boolean"
+            | "number"
+            | "u8"
+            | "Vec<u8>"
+            | "Buffer"
+            | "Uint8Array"
+            | "SecretString"
+    )
 }
 
 fn is_identifier(value: &str) -> bool {
@@ -1251,4 +1283,30 @@ pub(crate) fn privacy_sensitive_path(path: &str) -> bool {
         ),
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod annotation_tests {
+    use super::redact_sensitive_text;
+
+    #[test]
+    fn generic_annotations_survive_without_exempting_literal_assignments() {
+        for annotation in [
+            "pub token: Option<String>,",
+            "let token: Promise<string>;",
+            "token: Array<string>,",
+        ] {
+            assert_eq!(redact_sensitive_text(annotation).text, annotation);
+        }
+        for literal in [
+            r#"token: "Option<String>""#,
+            "TOKEN=Option<String>",
+            "token: opaque-value-123",
+        ] {
+            assert!(
+                redact_sensitive_text(literal).counts.total() > 0,
+                "{literal}"
+            );
+        }
+    }
 }

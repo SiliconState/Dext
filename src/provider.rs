@@ -23,6 +23,7 @@ pub(crate) enum ApiProvider {
     Anthropic,
     OpenAi,
     ChatGpt,
+    Agy,
 }
 
 impl serde::Serialize for ApiProvider {
@@ -38,6 +39,7 @@ impl<'de> serde::Deserialize<'de> for ApiProvider {
             "openai" | "openai-compatible" | "ollama" | "llama" | "llama.cpp" | "local"
             | "deepseek" => Self::OpenAi,
             "chatgpt" | "openai-codex" | "codex" | "codex-openai" => Self::ChatGpt,
+            "agy" | "agy-acp" | "antigravity" | "acp" | "acp-stdio" => Self::Agy,
             _ => Self::Anthropic,
         })
     }
@@ -54,6 +56,7 @@ impl ApiProvider {
             "openai" | "openai-compatible" | "ollama" | "llama" | "llama.cpp" | "local"
             | "deepseek" => Self::OpenAi,
             "chatgpt" | "openai-codex" | "codex" | "codex-openai" => Self::ChatGpt,
+            "agy" | "agy-acp" | "antigravity" | "acp" | "acp-stdio" => Self::Agy,
             "anthropic" | "claude" | "glm" | "zai" => Self::Anthropic,
             _ => {
                 let base = std::env::var("ANTHROPIC_BASE_URL")
@@ -78,6 +81,7 @@ impl ApiProvider {
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
             Self::ChatGpt => "chatgpt",
+            Self::Agy => "agy",
         }
     }
 }
@@ -96,6 +100,8 @@ pub(crate) enum RequestContract {
     OpenAiResponses,
     #[serde(rename = "chatgpt-responses", alias = "chatgpt", alias = "codex")]
     ChatGptResponses,
+    #[serde(rename = "acp-stdio", alias = "agy-acp", alias = "agy", alias = "acp")]
+    AcpStdio,
 }
 
 impl RequestContract {
@@ -104,6 +110,7 @@ impl RequestContract {
             ApiProvider::Anthropic => Self::AnthropicMessages,
             ApiProvider::OpenAi => Self::OpenAiChatCompletions,
             ApiProvider::ChatGpt => Self::ChatGptResponses,
+            ApiProvider::Agy => Self::AcpStdio,
         }
     }
 
@@ -112,6 +119,7 @@ impl RequestContract {
             Self::AnthropicMessages => ApiProvider::Anthropic,
             Self::OpenAiChatCompletions | Self::OpenAiResponses => ApiProvider::OpenAi,
             Self::ChatGptResponses => ApiProvider::ChatGpt,
+            Self::AcpStdio => ApiProvider::Agy,
         }
     }
 
@@ -125,6 +133,7 @@ impl RequestContract {
             Self::OpenAiChatCompletions => "openai-chat-completions",
             Self::OpenAiResponses => "openai-responses",
             Self::ChatGptResponses => "chatgpt-responses",
+            Self::AcpStdio => "acp-stdio",
         }
     }
 }
@@ -417,6 +426,7 @@ pub(crate) fn canonical_provider_id(raw: &str) -> String {
         "claude" => "anthropic".to_string(),
         "kimi-code" | "kimi-coding" | "kimi-membership" => "kimi".to_string(),
         "llama" | "llama.cpp" | "llamacpp" | "qwen" => "local".to_string(),
+        "agy-acp" | "antigravity" | "acp" => "agy".to_string(),
         other => other.to_string(),
     }
 }
@@ -624,7 +634,7 @@ pub(crate) fn deepseek_model_pricing(model: &str) -> Option<ModelPricing> {
 fn builtin_model_pricing(provider_id: &str, model: &str) -> Option<ModelPricing> {
     let model = model.to_ascii_lowercase();
     match canonical_provider_id(provider_id).as_str() {
-        "local" | "kimi" => Some(model_pricing(0.0, 0.0, 0.0, 0.0)),
+        "local" | "kimi" | "agy" => Some(model_pricing(0.0, 0.0, 0.0, 0.0)),
         "glm" if model.trim_end_matches("[1m]") == "glm-5.3-flash" => {
             Some(model_pricing(0.15, 0.5, 0.03, 0.0))
         }
@@ -745,11 +755,12 @@ fn hydrate_builtin_model_specs(profiles: &mut [ProviderProfile]) {
                     RequestContract::AnthropicMessages
                         | RequestContract::OpenAiResponses
                         | RequestContract::ChatGptResponses
+                        | RequestContract::AcpStdio
                 ) || provider_id == "openai",
             ),
             prompt_cache: Some(matches!(
                 provider_id.as_str(),
-                "anthropic" | "openai" | "chatgpt" | "deepseek" | "local"
+                "anthropic" | "openai" | "chatgpt" | "deepseek" | "local" | "agy"
             )),
         };
         if provider_id == "glm" {
@@ -1245,6 +1256,109 @@ pub(crate) fn built_in_provider_profiles() -> Vec<ProviderProfile> {
             model_defaults: ModelSpec::default(),
             model_specs: HashMap::new(),
         },
+        ProviderProfile {
+            id: "agy".to_string(),
+            builtin: Some(crate::agy_acp::AGY_BUILTIN_PROFILE_MARKER.to_string()),
+            display_name: "Antigravity (agy)".to_string(),
+            api_provider: ApiProvider::Agy,
+            base_url: crate::agy_acp::AGY_DEFAULT_BASE_URL.to_string(),
+            default_model: crate::agy_acp::AGY_DEFAULT_MODEL.to_string(),
+            models: vec![
+                "gemini-4-neon".to_string(),
+                "gemini-4-carbon".to_string(),
+                "gemini-4-hydrogen".to_string(),
+                "gemini-pro-orchestrator-neon".to_string(),
+                "gemini-pro-orchestrator".to_string(),
+                "gemini-pro-orchestrator-argon".to_string(),
+            ],
+            env_vars: Vec::new(),
+            requires_api_key: false,
+            login_url: None,
+            oauth_flow: None,
+            notes: Some(
+                "Antigravity CLI via official `agy acp --stdio` bridge with Dext's loopback MCP tool server. Uses your existing `agy` sign-in (`agy acp --login` if needed); set DEXT_AGY_PATH to override the binary. Antigravity-hosted Claude models can also be selected with `/model agy/claude-opus-5-5` or `/model agy/claude-sonnet-5-5`."
+                    .to_string(),
+            ),
+            context_window: Some(1_048_576),
+            model_context_windows: HashMap::new(),
+            model_effort_levels: HashMap::new(),
+            request_contract: Some(RequestContract::AcpStdio),
+            model_aliases: HashMap::from([
+                ("neon".to_string(), "gemini-4-neon".to_string()),
+                ("carbon".to_string(), "gemini-4-carbon".to_string()),
+                ("hydrogen".to_string(), "gemini-4-hydrogen".to_string()),
+                ("agy-claude-opus-5-5".to_string(), "claude-opus-5-5".to_string()),
+                (
+                    "agy-claude-sonnet-5-5".to_string(),
+                    "claude-sonnet-5-5".to_string(),
+                ),
+            ]),
+            model_defaults: ModelSpec {
+                context_window: Some(1_048_576),
+                max_output_tokens: Some(65_536),
+                effort_levels: ["low", "medium", "high", "xhigh"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                reasoning_modes: Vec::new(),
+                capabilities: ModelCapabilities {
+                    tools: Some(true),
+                    reasoning: Some(true),
+                    image_input: Some(true),
+                    prompt_cache: Some(true),
+                },
+                pricing: Some(model_pricing(0.0, 0.0, 0.0, 0.0)),
+            },
+            model_specs: {
+                let agy_spec = |levels: &[&str]| ModelSpec {
+                    context_window: Some(1_048_576),
+                    max_output_tokens: Some(65_536),
+                    effort_levels: levels.iter().map(|s| (*s).to_string()).collect(),
+                    reasoning_modes: Vec::new(),
+                    capabilities: ModelCapabilities {
+                        tools: Some(true),
+                        reasoning: Some(true),
+                        image_input: Some(true),
+                        prompt_cache: Some(true),
+                    },
+                    pricing: Some(model_pricing(0.0, 0.0, 0.0, 0.0)),
+                };
+                HashMap::from([
+                    (
+                        "gemini-4-neon".to_string(),
+                        agy_spec(&["low", "medium", "high", "xhigh"]),
+                    ),
+                    (
+                        "gemini-4-carbon".to_string(),
+                        agy_spec(&["low", "medium", "high"]),
+                    ),
+                    (
+                        "gemini-4-hydrogen".to_string(),
+                        agy_spec(&["low", "medium", "high", "xhigh"]),
+                    ),
+                    (
+                        "gemini-pro-orchestrator-neon".to_string(),
+                        agy_spec(&["low", "medium", "high", "xhigh"]),
+                    ),
+                    (
+                        "gemini-pro-orchestrator".to_string(),
+                        agy_spec(&["low", "medium", "high"]),
+                    ),
+                    (
+                        "gemini-pro-orchestrator-argon".to_string(),
+                        agy_spec(&["low", "medium", "high"]),
+                    ),
+                    (
+                        "claude-opus-5-5".to_string(),
+                        agy_spec(&["low", "medium", "high"]),
+                    ),
+                    (
+                        "claude-sonnet-5-5".to_string(),
+                        agy_spec(&["low", "medium", "high"]),
+                    ),
+                ])
+            },
+        },
     ];
     hydrate_builtin_model_specs(&mut profiles);
     profiles
@@ -1495,6 +1609,9 @@ pub(crate) fn normalize_provider_profile(mut profile: ProviderProfile) -> Option
         ("anthropic", Some(ANTHROPIC_BUILTIN_PROFILE_MARKER)) => {
             Some(ANTHROPIC_BUILTIN_PROFILE_MARKER.to_string())
         }
+        ("agy", Some(crate::agy_acp::AGY_BUILTIN_PROFILE_MARKER)) => {
+            Some(crate::agy_acp::AGY_BUILTIN_PROFILE_MARKER.to_string())
+        }
         _ => None,
     };
 
@@ -1526,6 +1643,7 @@ pub(crate) fn normalize_provider_profile(mut profile: ProviderProfile) -> Option
         profile.default_model = match (request_contract_for_profile(&profile), profile.id.as_str())
         {
             (RequestContract::ChatGptResponses, _) => CHATGPT_DEFAULT_MODEL,
+            (RequestContract::AcpStdio, _) => crate::agy_acp::AGY_DEFAULT_MODEL,
             (_, "local") => DEFAULT_LOCAL_MODEL,
             _ => "glm-5.2[1m]",
         }
@@ -3006,18 +3124,20 @@ pub(crate) fn resolve_provider_model(profile: &ProviderProfile) -> String {
             if force || compatible {
                 return t;
             }
-            if !force
-                && !compatible
-                && request_contract_for_profile(profile).api_provider() == ApiProvider::OpenAi
-                && !profile.requires_api_key
-            {
-                let looks_local = is_local_llama_provider(
-                    &profile.id,
-                    request_contract_for_profile(profile).api_provider(),
-                    &profile.base_url,
-                );
-                if looks_local {
+            if !force && !compatible && !profile.requires_api_key {
+                let contract = request_contract_for_profile(profile);
+                if contract == RequestContract::AcpStdio {
                     return t;
+                }
+                if contract.api_provider() == ApiProvider::OpenAi {
+                    let looks_local = is_local_llama_provider(
+                        &profile.id,
+                        contract.api_provider(),
+                        &profile.base_url,
+                    );
+                    if looks_local {
+                        return t;
+                    }
                 }
             }
         }
@@ -3043,6 +3163,9 @@ pub(crate) fn resolve_provider_base_url(profile: &ProviderProfile) -> String {
             }
         }
         ApiProvider::ChatGpt => {}
+        ApiProvider::Agy => {
+            return crate::agy_acp::resolve_agy_base_url(&profile.base_url);
+        }
         ApiProvider::Anthropic => {
             if let Ok(v) = std::env::var("ANTHROPIC_BASE_URL") {
                 let t = v.trim().trim_end_matches('/').to_string();
@@ -3089,6 +3212,7 @@ pub(crate) fn provider_request_url(base_url: &str, contract: RequestContract) ->
                 format!("{base}/v1/messages")
             }
         }
+        RequestContract::AcpStdio => base.to_string(),
     }
 }
 
@@ -3464,6 +3588,9 @@ pub(crate) fn apply_provider_headers(
             }
             req
         }
+        ApiProvider::Agy => {
+            anyhow::bail!("agy uses ACP stdio transport and does not send HTTP provider headers")
+        }
         ApiProvider::Anthropic => {
             let mut req = req.header("anthropic-version", ANTHROPIC_API_VERSION);
             if anthropic_subscription {
@@ -3603,7 +3730,31 @@ pub(crate) fn resolve_runtime_provider(
     // backend returns HTTP 400 "The '<model>' model is not supported when
     // using Codex with a ChatGPT account." on the first turn after the stale
     // save.
-    if selected.is_none() {
+    let env_provider_override = ["DEXT_PROVIDER", "DEXT_PROFILE", "DEXT_API_PROVIDER"]
+        .into_iter()
+        .any(|name| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        });
+    let provider_model_env = format!(
+        "DEXT_MODEL_{}",
+        canonical_provider_id(&profile.id)
+            .replace('-', "_")
+            .to_ascii_uppercase()
+    );
+    let env_model_override = ["DEXT_MODEL", provider_model_env.as_str()]
+        .into_iter()
+        .any(|name| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        });
+    if selected.is_none()
+        && !env_provider_override
+        && !env_model_override
+        && profile.requires_api_key
+    {
         let builtins = built_in_provider_profiles();
         let active_canonical = canonical_provider_id(&profile.id);
         let owned_by_active = builtins
@@ -3646,6 +3797,27 @@ pub(crate) fn resolve_runtime_provider(
     }
 
     let base_url = resolve_provider_base_url(&profile);
+    if request_contract_for_profile(&profile) == RequestContract::AcpStdio {
+        let available = crate::agy_acp::agy_binary_available();
+        if !available && require_credentials {
+            anyhow::bail!(
+                "agy CLI binary not found on PATH. Install Antigravity CLI (`agy`) or set DEXT_AGY_PATH."
+            );
+        }
+        return Ok(ResolvedProviderConfig {
+            requires_api_key: false,
+            profile,
+            api_key: String::new(),
+            auth_kind: RuntimeAuthKind::None,
+            key_source: if available {
+                "cli:agy".to_string()
+            } else {
+                "missing:agy (install agy CLI or set DEXT_AGY_PATH)".to_string()
+            },
+            model,
+            base_url,
+        });
+    }
     let mut store = store;
     let explicit_api_key = dext_api_key_override();
     let stored_oauth = store
@@ -3728,6 +3900,13 @@ pub(crate) fn resolve_runtime_provider(
 }
 
 pub(crate) fn provider_auth_status(profile: &ProviderProfile, store: &AuthStore) -> String {
+    if request_contract_for_profile(profile) == RequestContract::AcpStdio {
+        return if crate::agy_acp::agy_binary_available() {
+            "cli:agy".to_string()
+        } else {
+            "missing:agy".to_string()
+        };
+    }
     let canonical = canonical_provider_id(&profile.id);
     if let Some(entry) = store
         .providers
@@ -3761,6 +3940,9 @@ pub(crate) fn provider_has_available_credentials(
     profile: &ProviderProfile,
     store: &AuthStore,
 ) -> bool {
+    if request_contract_for_profile(profile) == RequestContract::AcpStdio {
+        return crate::agy_acp::agy_binary_available();
+    }
     !profile.requires_api_key || resolve_provider_api_key(profile, store).is_some()
 }
 
@@ -5996,6 +6178,34 @@ pub(crate) fn login_provider(
 
     if key.trim().is_empty() {
         if !profile.requires_api_key {
+            if request_contract_for_profile(&profile) == RequestContract::AcpStdio {
+                let Some(agy_bin) = crate::agy_acp::resolve_agy_binary() else {
+                    anyhow::bail!(
+                        "agy CLI binary not found on PATH. Install Antigravity CLI (`agy`) or set DEXT_AGY_PATH."
+                    );
+                };
+                if allow_prompt && explicit_web {
+                    let status = Command::new(&agy_bin)
+                        .args(["acp", "--login"])
+                        .status()
+                        .with_context(|| format!("run `{} acp --login`", agy_bin.display()))?;
+                    if !status.success() {
+                        anyhow::bail!("`agy acp --login` exited with status {status}");
+                    }
+                }
+                catalog.active_provider = profile.id.clone();
+                save_provider_catalog(&catalog)?;
+                return Ok(LoginResult {
+                    message: format!(
+                        "provider '{}' selected using `{}` (ACP stdio). Run `agy acp --login` in your terminal if you have not signed in to Antigravity yet.",
+                        profile.id,
+                        agy_bin.display()
+                    ),
+                    provider_id: profile.id.clone(),
+                    awaiting_credentials: false,
+                    cancelled: false,
+                });
+            }
             catalog.active_provider = profile.id.clone();
             save_provider_catalog(&catalog)?;
             return Ok(LoginResult {
@@ -6032,10 +6242,11 @@ pub(crate) fn login_provider(
         if !explicit_web
             && !anthropic_subscription_login
             && let Some((secret, source)) = resolve_provider_api_key(&profile, &store)
+            && source != "env:DEXT_API_KEY"
         {
-            catalog.active_provider = profile.id.clone();
-            save_provider_catalog(&catalog)?;
             if source.starts_with("auth:") {
+                catalog.active_provider = profile.id.clone();
+                save_provider_catalog(&catalog)?;
                 return Ok(LoginResult {
                     message: format!(
                         "provider '{}' already authenticated via {} and set active",
@@ -6048,12 +6259,15 @@ pub(crate) fn login_provider(
             }
 
             if source.starts_with("env:") {
+                validate_login_secret_for_provider(&profile, &secret)?;
                 store.providers.insert(
                     canonical_provider_id(&profile.id),
                     StoredCredential::ApiKey { key: secret },
                 );
                 save_auth_store(&store)?;
                 clear_pending_oauth_for_provider(&profile.id);
+                catalog.active_provider = profile.id.clone();
+                save_provider_catalog(&catalog)?;
                 return Ok(LoginResult {
                     message: format!(
                         "imported credentials for provider '{}' from {} into {} and set it active",
@@ -6278,9 +6492,15 @@ fn render_provider_models(profile: &ProviderProfile) -> String {
         );
     }
     if !profile.requires_api_key {
-        out.push_str(
-            "\nnote: no credentials required; the local/server endpoint must already be running.",
-        );
+        if request_contract_for_profile(profile) == RequestContract::AcpStdio {
+            out.push_str(
+                "\nnote: uses local Antigravity CLI (`agy acp --stdio`); run `agy acp --login` if not signed in.",
+            );
+        } else {
+            out.push_str(
+                "\nnote: no credentials required; the local/server endpoint must already be running.",
+            );
+        }
     }
     if let Some(notes) = &profile.notes {
         out.push('\n');
@@ -7606,5 +7826,32 @@ mod tests {
             normalized.providers.get("chatgpt"),
             Some(StoredCredential::ApiKey { key }) if key == "canonical-key"
         ));
+    }
+
+    #[test]
+    fn builtin_agy_profile_resolves_contract_aliases_and_zero_pricing() {
+        let profiles = built_in_provider_profiles();
+        let agy = profiles
+            .iter()
+            .find(|p| p.id == "agy")
+            .expect("built-in agy provider");
+        assert_eq!(agy.api_provider, ApiProvider::Agy);
+        assert_eq!(request_contract_for_profile(agy), RequestContract::AcpStdio);
+        assert!(!agy.requires_api_key);
+        assert_eq!(agy.default_model, "gemini-4-neon");
+        assert_eq!(normalize_provider_model_value(agy, "neon"), "gemini-4-neon");
+        assert_eq!(
+            normalize_provider_model_value(agy, "agy-claude-opus-5-5"),
+            "claude-opus-5-5"
+        );
+        let spec = resolve_model_spec(agy, "gemini-4-neon");
+        assert_eq!(spec.context_window, Some(1_048_576));
+        assert!(spec.tools && spec.reasoning && spec.image_input);
+        assert_eq!(
+            spec.pricing.as_ref().map(|p| p.input_usd_per_mtok),
+            Some(0.0)
+        );
+        assert_eq!(canonical_provider_id("antigravity"), "agy");
+        assert_eq!(canonical_provider_id("agy-acp"), "agy");
     }
 }

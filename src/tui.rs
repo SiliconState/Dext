@@ -1,3 +1,6 @@
+mod composer;
+use composer::wrap_input_visual;
+
 use anyhow::Result;
 use crossterm::event::{
     self as cterm_event, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -5133,8 +5136,13 @@ fn home_tilde_with_home(path: &str, home: &str) -> String {
 }
 
 fn home_tilde(path: &str) -> String {
+    #[cfg(windows)]
     let home = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_default();
+    #[cfg(not(windows))]
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_default();
     home_tilde_with_home(path, &home)
 }
@@ -5160,7 +5168,7 @@ fn turn_tool_summary(counts: &HashMap<String, usize>) -> Option<(usize, String)>
     }
 
     let categories: &[(&[&str], &str, &str)] = &[
-        (&["read_file", "read_symbol"], "read", "reads"),
+        (&["read_file", "read_symbol", "read_image"], "read", "reads"),
         (&["rg", "fzf"], "search", "searches"),
         (&["fd"], "find", "finds"),
         (&["edit_file", "multi_edit"], "edit", "edits"),
@@ -6069,7 +6077,8 @@ pub(crate) fn display_clusters(s: &str) -> Vec<DisplayCluster> {
         // continuation (combining mark / VS16 / ZWJ), a base char extending a
         // ZWJ sequence (👨‍👩‍👧), or the second regional indicator of a flag pair.
         let continues = start.is_some()
-            && ((w == 0 && !ch.is_control()) || prev_was_zwj || (is_ri && ri_run % 2 == 1));
+            && !ch.is_control()
+            && (w == 0 || prev_was_zwj || (is_ri && ri_run % 2 == 1));
         if !continues {
             if let Some(bs) = start.take() {
                 let slice = &s[bs..i];
@@ -6146,56 +6155,6 @@ fn clamp_chars_with_indicator(s: &str, max_cells: usize) -> String {
 #[cfg(test)]
 fn clamp_chars_with_hint(s: &str, max_cells: usize) -> String {
     clamp_chars_with_indicator(s, max_cells)
-}
-
-fn wrap_input_visual(
-    input: &str,
-    cursor_byte: usize,
-    max_cols: usize,
-) -> (Vec<String>, usize, usize) {
-    let cols = max_cols.max(1);
-    let clamped = cursor_byte.min(input.len());
-
-    let mut lines = vec![String::new()];
-    let mut row = 0usize;
-    let mut col = 0usize;
-    let mut cursor_row = 0usize;
-    let mut cursor_col = 0usize;
-    let mut cursor_set = false;
-
-    for c in display_clusters(input) {
-        let end = c.byte_start + c.byte_len;
-        if !cursor_set && clamped <= end {
-            cursor_row = row;
-            cursor_col = if clamped <= c.byte_start {
-                col
-            } else {
-                col + c.width
-            };
-            cursor_set = true;
-        }
-        let cluster = &input[c.byte_start..end];
-        if cluster.starts_with('\n') {
-            lines.push(String::new());
-            row += 1;
-            col = 0;
-            continue;
-        }
-        if col + c.width > cols {
-            lines.push(String::new());
-            row += 1;
-            col = 0;
-        }
-        lines[row].push_str(cluster);
-        col += c.width;
-    }
-
-    if !cursor_set {
-        cursor_row = row;
-        cursor_col = col;
-    }
-
-    (lines, cursor_row, cursor_col)
 }
 
 fn login_input_is_non_secret_command(state: &TuiState) -> bool {
@@ -10275,6 +10234,8 @@ fn render_path_picker(frame: &mut ratatui::Frame, state: &mut TuiState, area: Re
                     picker
                         .directory
                         .strip_prefix(&picker.root)
+                        .ok()
+                        .filter(|p| !p.as_os_str().is_empty())
                         .unwrap_or(Path::new(".")),
                 )
                 .unwrap_or_else(|| picker.directory.to_string_lossy()),
@@ -10463,7 +10424,15 @@ fn help_overlay_text(width: u16) -> Text<'static> {
         ),
         ("Ctrl+E", "cycle reasoning depth"),
         ("PgUp / PgDn", "scroll transcript"),
-        ("Up / Down", "history (single-line input only)"),
+        (
+            "Up / Down",
+            "move through draft lines; browse history on one line",
+        ),
+        ("Home / End", "start or end of current line"),
+        (
+            "Ctrl+A / U / K / W",
+            "line start / delete left / delete right / delete word",
+        ),
         ("? / F1", "toggle this help (F1 works with a draft)"),
     ];
     let legend_rows: &[(&str, &str)] = &[
@@ -11566,6 +11535,16 @@ fn draw(frame: &mut ratatui::Frame, state: &mut TuiState) {
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_style(input_border_style(state));
+    if !state.status.trim().is_empty() && !matches!(state.status.as_str(), "ready" | "thinking") {
+        let status = single_line_display_text(&state.status);
+        let title = clamp_chars(status.trim(), input_area.width.saturating_sub(4) as usize);
+        if !title.is_empty() {
+            block = block.title(Span::styled(
+                format!(" {title} "),
+                Style::default().fg(Color::Cyan),
+            ));
+        }
+    }
     if !hint.is_empty() {
         block = block.title_bottom(
             Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))).right_aligned(),
@@ -12385,6 +12364,10 @@ fn handle_key(
             )
         };
         let choice = match (key.code, key.modifiers) {
+            (KeyCode::Char('c'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+                interrupt.store(true, Ordering::SeqCst);
+                Some(Choice::Deny)
+            }
             (KeyCode::Char('y') | KeyCode::Char('Y'), modifiers) if plain_choice_key(modifiers) => {
                 Some(Choice::Once)
             }
@@ -12552,12 +12535,8 @@ fn handle_key(
             } else if state.agent_busy {
                 if state.input.trim().is_empty() {
                     crate::provider::interrupt_active_oauth_login();
-                    if interrupt.swap(true, Ordering::SeqCst) {
-                        state.quit = true;
-                        let _ = agent_input.send(FromTui::Quit);
-                    } else {
-                        state.status = "interrupting… Esc again quits".to_string();
-                    }
+                    interrupt.store(true, Ordering::SeqCst);
+                    state.status = "interrupting… (Ctrl+C twice to quit)".to_string();
                 } else {
                     state.clear_input();
                     state.clear_slash_completion_selection();
@@ -12700,15 +12679,25 @@ fn handle_key(
         }
         (KeyCode::PageUp | KeyCode::PageDown, _) => {}
         (KeyCode::Up | KeyCode::Down, m) if m.contains(KeyModifiers::SHIFT) => {}
+        (KeyCode::Char('a'), m) if is_ctrl(m) => {
+            state.cursor = composer::line_start(&state.input, state.cursor);
+        }
+        (KeyCode::Char(key @ ('u' | 'k' | 'w')), m) if is_ctrl(m) => {
+            let cursor = state.cursor;
+            let range = match key {
+                'u' => composer::line_start(&state.input, cursor)..cursor,
+                'k' => cursor..composer::line_end(&state.input, cursor),
+                _ => composer::previous_word(&state.input, cursor)..cursor,
+            };
+            state.cursor = range.start;
+            state.remove_input_range(range.start, range.end);
+            state.reset_slash_completion_selection();
+        }
         (KeyCode::Home, m) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-            state.cursor = state.input[..state.cursor]
-                .rfind('\n')
-                .map_or(0, |pos| pos + 1);
+            state.cursor = composer::line_start(&state.input, state.cursor);
         }
         (KeyCode::End, m) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-            state.cursor = state.input[state.cursor..]
-                .find('\n')
-                .map_or(state.input.len(), |pos| state.cursor + pos);
+            state.cursor = composer::line_end(&state.input, state.cursor);
         }
         (KeyCode::Backspace, _) => {
             if state.cursor > 0 {
@@ -12768,8 +12757,27 @@ fn handle_key(
                 state.history_idx = None;
             }
         }
+        (key @ (KeyCode::Up | KeyCode::Down), m)
+            if !m.intersects(
+                KeyModifiers::CONTROL
+                    | KeyModifiers::ALT
+                    | KeyModifiers::SUPER
+                    | KeyModifiers::META,
+            ) && state.input_display_override.is_none()
+                && let Some(target) = composer::vertical_cursor(
+                    &state.input,
+                    state.cursor,
+                    state.input_area.width.saturating_sub(2).max(1) as usize,
+                    key == KeyCode::Down,
+                ) =>
+        {
+            state.cursor = target;
+        }
         (KeyCode::Up, _) => {
-            if state.input.contains('\n') || state.history.is_empty() {
+            if state.input_display_override.is_some()
+                || state.input.contains('\n')
+                || state.history.is_empty()
+            {
                 return;
             }
             let idx = match state.history_idx {
@@ -12783,7 +12791,7 @@ fn handle_key(
             }
         }
         (KeyCode::Down, _) => {
-            if state.input.contains('\n') {
+            if state.input_display_override.is_some() || state.input.contains('\n') {
                 return;
             }
             let Some(i) = state.history_idx else {
@@ -13391,6 +13399,9 @@ async fn render_session(mut agent: Agent, initial_task: Option<String>) -> Resul
     );
     state.context_mode = context_mode;
     state.reasoning_mode = reasoning_mode;
+    state.provider_label = agent.provider_id.clone();
+    state.api_family = crate::api_family_label(agent.request_contract()).to_string();
+    state.auth_source = agent.key_source.clone();
     state.sandbox_path = agent.sandbox_root.clone();
     agent.git_context = git_context.clone();
     state.git_branch = git_context.clone();
@@ -13553,8 +13564,16 @@ async fn render_session(mut agent: Agent, initial_task: Option<String>) -> Resul
                     };
                     clear_secret_string(&mut text);
                     match result {
-                        Ok(Some(msg)) => agent.sink.emit(AgentEvent::Slash(msg)),
-                        Ok(None) => {}
+                        Ok(Some(msg)) => {
+                            agent.emit_runtime_provider_state();
+                            agent.sink.emit(AgentEvent::Slash(msg));
+                        }
+                        Ok(None) => {
+                            agent.emit_runtime_provider_state();
+                            agent.sink.emit(AgentEvent::LoginInputMode {
+                                provider: agent.pending_login_provider.clone(),
+                            });
+                        }
                         Err(e) => {
                             agent
                                 .sink
@@ -26531,6 +26550,26 @@ mod tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert_eq!(lines[0], "abcd⚠️");
         assert_eq!(lines[1], "ef");
+    }
+
+    #[test]
+    fn wrap_input_visual_places_cursor_after_newline_and_soft_wrap() {
+        let (lines, row, col) = wrap_input_visual("hello\n", 6, 20);
+        assert_eq!(lines, vec!["hello", ""]);
+        assert_eq!((row, col), (1, 0));
+
+        let (_, row, col) = wrap_input_visual("hello\nworld", 5, 20);
+        assert_eq!((row, col), (0, 5));
+
+        let (_, row, col) = wrap_input_visual("hello\nworld", 6, 20);
+        assert_eq!((row, col), (1, 0));
+
+        let (lines, row, col) = wrap_input_visual("abcdefghijX", 11, 10);
+        assert_eq!(lines, vec!["abcdefghij", "X"]);
+        assert_eq!((row, col), (1, 1));
+
+        let (_, row, col) = wrap_input_visual("abcdefghijX", 10, 10);
+        assert_eq!((row, col), (1, 0));
     }
 
     #[test]

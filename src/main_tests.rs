@@ -245,6 +245,7 @@ fn test_agent(root: &Path) -> Agent {
         image_budget_this_turn: image::ImageBudget::default(),
         turn_image_cache: Mutex::default(),
         last_checkpoint_signature: None,
+        agy_session: None,
     }
 }
 
@@ -887,6 +888,12 @@ fn git_checkpoint_unborn_head_blocks_existing_state_but_allows_new_file_targets(
         git_checkpoints::create_checkpoint(&root, "write_file", &["new-target.txt".to_string()], 4)
             .expect("new target has no prior state to preserve");
     assert!(new_target.is_none());
+    git_ok(&root, &["add", "created.txt"]);
+    std::fs::remove_file(root.join("created.txt")).unwrap();
+    let error =
+        git_checkpoints::create_checkpoint(&root, "write_file", &["created.txt".to_string()], 5)
+            .expect_err("a staged target is prior state even if missing from disk");
+    assert!(error.contains("no initial commit"), "{error}");
     assert!(!root.join(".dext/checkpoints/manifest.txt").exists());
 }
 
@@ -8370,7 +8377,6 @@ fn latest_session_roundtrip_restores_history_usage_and_sandbox() -> Result<()> {
             .files_changed
             .push("/tmp/scratch.py".to_string());
         saved.work_ledger.code_loop.note_mutation();
-        saved.work_ledger.code_loop.note_verification("focused");
         saved.work_ledger.verification.push(VerificationRecord {
             evidence_version: verification::EVIDENCE_VERSION,
             reusable: true,
@@ -12305,6 +12311,101 @@ fn later_tool_in_round_checkpoints_state_from_earlier_mutation() {
     );
 
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn agy_prompt_preserves_all_pending_user_messages_without_replaying_synced_history() {
+    let root = temp_test_dir("agy-prompt-tail");
+    let _cleanup = RemoveDirOnDrop(root.clone());
+    let mut agent = test_agent(&root);
+    for (role, text) in [
+        ("user", "prior request"),
+        ("assistant", "prior answer"),
+        ("user", "latest request"),
+        ("user", "hook context"),
+        ("user", "queued instruction"),
+    ] {
+        agent.history.push(Message {
+            role: role.into(),
+            content: vec![Block::Text { text: text.into() }],
+        });
+    }
+    let warm = agent.build_agy_prompt_text("runtime context", Some(2));
+    assert!(!warm.contains("prior request"));
+    for text in [
+        "latest request",
+        "hook context",
+        "queued instruction",
+        "runtime context",
+    ] {
+        assert!(warm.contains(text), "{warm}");
+        assert!(
+            agent
+                .build_agy_prompt_text("runtime context", None)
+                .contains(text)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn session_lock_rejects_symlinked_state_directory_without_touching_target() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let _guard = env_lock();
+    let root = temp_test_dir("session-lock-symlink");
+    let _cleanup = RemoveDirOnDrop(root.clone());
+    let _env = PackEnvGuard::new(&root.join("state"));
+    let outside = root.join("outside");
+    std::fs::create_dir(&outside)?;
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755))?;
+    let path = session::session_state_dir(&root, "linked");
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    symlink(&outside, path)?;
+    assert!(SessionStateLock::acquire(&root, "linked").is_err());
+    assert_eq!(
+        std::fs::metadata(&outside)?.permissions().mode() & 0o777,
+        0o755
+    );
+    assert!(std::fs::read_dir(outside)?.next().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_file_edits_are_prepared_at_dispatch_and_undo_restores_intermediate_bytes() {
+    let root = temp_test_dir("same-file-round");
+    let _cleanup = RemoveDirOnDrop(root.clone());
+    git_ok(&root, &["init", "-q"]);
+    git_ok(&root, &["config", "user.email", "test@example.invalid"]);
+    git_ok(&root, &["config", "user.name", "Test"]);
+    std::fs::write(root.join("note.txt"), "initial\n").unwrap();
+    git_ok(&root, &["add", "note.txt"]);
+    git_ok(&root, &["commit", "-qm", "base"]);
+    let mut agent = test_agent(&root);
+    agent.session_enabled = false;
+    agent.set_approval_profile(ApprovalProfile::Always);
+    agent.set_sandbox_profile(SandboxProfile::DangerFullAccess);
+    let mut state = orchestrator::TurnRuntimeState::new();
+    agent.execute_tool_round(ToolRoundContext {
+        tool_calls: vec![
+            ("first".into(), "edit_file".into(), json!({"path":"note.txt","old_string":"initial","new_string":"middle"})),
+            ("second".into(), "multi_edit".into(), json!({"path":"./note.txt","edits":[{"old_string":"middle","new_string":"final"}]})),
+        ],
+        iterations: 1, turn_id: "same-file".into(), objective_apply_fixes_allowed: true,
+        turn_state: &mut state, denied_signatures: HashSet::new(), hooks_approval_decided: true, hooks_approved: false,
+    }).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("note.txt")).unwrap(),
+        "final\n"
+    );
+    assert_eq!(agent.work_ledger.code_loop.mutation_sequence, 2);
+    let latest = git_checkpoints::latest_checkpoint(&root).unwrap().unwrap();
+    assert_eq!(latest.tool_name, "multi_edit");
+    git_checkpoints::restore_worktree(&root, &latest, git_checkpoints::RestoreMode::Worktree)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("note.txt")).unwrap(),
+        "middle\n"
+    );
 }
 
 #[test]
@@ -17270,19 +17371,6 @@ fn sync_runner_reaps_background_children_after_shell_exit() {
 
 #[test]
 fn code_loop_and_verification_guards_persist_strategy_state() {
-    let mut state = CodeLoopState::default();
-    for _ in 0..2 {
-        state.note_mutation();
-        state.note_verification("focused");
-    }
-    state.note_mutation();
-    let blocked = state
-        .guard("V")
-        .expect("third edit/verify cycle must pivot");
-    assert!(blocked.contains("PIVOT REQUIRED"), "{blocked}");
-    state.note_review();
-    assert!(state.guard("V").is_none());
-
     let all_gates = verification::classify(CANONICAL_REQUIRED_GATES_COMMAND).unwrap();
     let release_gate = verification::classify("cargo test --release --locked").unwrap();
     let mut ledger = WorkLedger::default();
@@ -21882,6 +21970,7 @@ fn configure_stream_recovery_agent(agent: &mut Agent, contract: RequestContract)
         RequestContract::OpenAiChatCompletions => "deepseek",
         RequestContract::OpenAiResponses => "openai",
         RequestContract::ChatGptResponses => "chatgpt",
+        RequestContract::AcpStdio => "agy",
     };
     let mut profile = built_in_provider_profiles()
         .into_iter()
@@ -23843,7 +23932,7 @@ fn deepseek_review_respects_declared_effort_limits_and_loopback_vendor_isolation
     let summary = agent.prepare_summary_request(&[], "")?;
     let summary: Value = serde_json::from_slice(
         summary
-            .request
+            .http_request()
             .body()
             .and_then(reqwest::Body::as_bytes)
             .context("summary bytes")?,
@@ -23926,7 +24015,7 @@ fn deepseek_request_maps_effort_and_isolates_vendor_fields() -> Result<()> {
     let summary = agent.prepare_summary_request(&[], "")?;
     let summary: Value = serde_json::from_slice(
         summary
-            .request
+            .http_request()
             .body()
             .and_then(reqwest::Body::as_bytes)
             .context("summary bytes")?,
@@ -30446,6 +30535,7 @@ fn legacy_bundled_providers_are_pruned_from_catalog() -> Result<()> {
                 "kimi",
                 "deepseek",
                 "local",
+                "agy",
             ]
         );
 
@@ -31296,8 +31386,17 @@ fn default_provider_catalog_includes_core_multi_provider_set() -> Result<()> {
                 "kimi",
                 "deepseek",
                 "local",
+                "agy",
             ]
         );
+        let agy = catalog
+            .providers
+            .iter()
+            .find(|p| p.id == "agy")
+            .expect("agy provider");
+        assert_eq!(agy.api_provider, ApiProvider::Agy);
+        assert_eq!(request_contract_for_profile(agy), RequestContract::AcpStdio);
+        assert!(!agy.requires_api_key);
         let kimi = catalog
             .providers
             .iter()
@@ -34649,7 +34748,7 @@ fn model_review_haiku_off_disables_default_thinking_and_omits_replay() -> Result
         assert!(body["messages"].to_string().contains("call_1"));
         let summary = agent.prepare_summary_request(&agent.history, "")?;
         let body: Value =
-            serde_json::from_slice(summary.request.body().unwrap().as_bytes().unwrap())?;
+            serde_json::from_slice(summary.http_request().body().unwrap().as_bytes().unwrap())?;
         assert_eq!(body["thinking"]["type"], "disabled");
         assert_eq!(body["output_config"]["effort"], "low");
         assert!(body.get("tools").is_none());
@@ -35293,6 +35392,7 @@ fn provider_requests_preserve_tool_result_failures_without_mutating_history() ->
                         .context("Responses tool result")?,
                     "output",
                 ),
+                RequestContract::AcpStdio => unreachable!("HTTP tool result test"),
             };
             let expected = if contract == RequestContract::AnthropicMessages {
                 assert_eq!(
@@ -35348,6 +35448,7 @@ async fn failed_tool_continues_after_provider_retry_without_reexecuting() -> Res
                             "id":item_id, "call_id":id, "name":name, "arguments":arguments}]}}),
                 ]
             }
+            RequestContract::AcpStdio => unreachable!("HTTP SSE test"),
         };
         events
             .into_iter()
@@ -35816,9 +35917,9 @@ fn chatgpt_large_summary_request_gzip_preserves_json_and_summary_cap() -> Result
         }],
     }];
     let summary = agent.prepare_summary_request(&old, &evidence)?;
-    assert_eq!(summary.request.headers()["content-encoding"], "gzip");
+    assert_eq!(summary.http_request().headers()["content-encoding"], "gzip");
     let wire = summary
-        .request
+        .http_request()
         .body()
         .and_then(reqwest::Body::as_bytes)
         .unwrap();
@@ -35842,7 +35943,13 @@ fn chatgpt_large_summary_request_gzip_preserves_json_and_summary_cap() -> Result
             .contains(evidence.trim())
     );
     let small = agent.prepare_summary_request(&old, "small evidence")?;
-    assert!(small.request.headers().get("content-encoding").is_none());
+    assert!(
+        small
+            .http_request()
+            .headers()
+            .get("content-encoding")
+            .is_none()
+    );
     let error = agent
         .prepare_summary_request(&old, &"x".repeat(PROVIDER_JSON_BODY_CAP + 1))
         .err()
@@ -37323,6 +37430,7 @@ fn all_provider_tool_wrappers_preserve_dynamic_tool_semantics() {
                 assert_eq!(tool["description"], runtime.description);
                 assert_eq!(tool["parameters"], runtime.schema);
             }
+            RequestContract::AcpStdio => unreachable!("HTTP tool schema test"),
         }
     }
 

@@ -1,3 +1,5 @@
+mod agy_acp;
+mod agy_turn;
 mod claude_subscription;
 mod compaction;
 mod crash;
@@ -389,6 +391,7 @@ fn stream_recovery_reason(
                 (contract, stop_reason),
                 (RequestContract::AnthropicMessages, Some("max_tokens"))
                     | (RequestContract::OpenAiChatCompletions, Some("length"))
+                    | (RequestContract::AcpStdio, Some("max_tokens"))
             ) {
                 Some("output_token_limit".to_string())
             } else {
@@ -2441,6 +2444,9 @@ impl EventSink for JsonSink {
         {
             Self::emit_json_line(&value);
         }
+        if self.permissions.is_some() {
+            return Box::pin(std::future::ready(LocalAuthSecret::Unavailable));
+        }
         self.inner.request_local_auth_secret_async(tool, message)
     }
 
@@ -2452,6 +2458,9 @@ impl EventSink for JsonSink {
             })
         {
             Self::emit_json_line(&value);
+        }
+        if self.permissions.is_some() {
+            return LocalAuthSecret::Unavailable;
         }
         self.inner.request_local_auth_secret(tool, message)
     }
@@ -5477,10 +5486,17 @@ fn translate_exclude_globs_for_rg(extra: Vec<String>) -> Vec<String> {
         let arg = &extra[idx];
         if arg == "--glob" || arg == "-g" {
             if let Some(glob) = extra.get(idx + 1) {
-                out.push(arg.clone());
                 if rg_negated_glob_is_recursive(glob) {
-                    out.push(format!("!**/{}/**", glob.trim_start_matches('!')));
+                    let dir_only = glob.ends_with('/');
+                    let body = glob.trim_start_matches('!').trim_end_matches('/');
+                    out.push(arg.clone());
+                    out.push(format!("!**/{body}/**"));
+                    if !dir_only {
+                        out.push(arg.clone());
+                        out.push(format!("!**/{body}"));
+                    }
                 } else {
+                    out.push(arg.clone());
                     out.push(glob.clone());
                 }
                 idx += 2;
@@ -5490,7 +5506,12 @@ fn translate_exclude_globs_for_rg(extra: Vec<String>) -> Vec<String> {
             }
         } else if let Some(glob) = arg.strip_prefix("--glob=") {
             if rg_negated_glob_is_recursive(glob) {
-                out.push(format!("--glob=!**/{}/**", glob.trim_start_matches('!')));
+                let dir_only = glob.ends_with('/');
+                let body = glob.trim_start_matches('!').trim_end_matches('/');
+                out.push(format!("--glob=!**/{body}/**"));
+                if !dir_only {
+                    out.push(format!("--glob=!**/{body}"));
+                }
             } else {
                 out.push(arg.clone());
             }
@@ -8410,6 +8431,12 @@ fn execute_tool_with_cache_for_context(
             }
             let path = prepared.path();
             let after = prepared.after_text();
+            if !prepared.is_new_file() && prepared.before_text() == after {
+                return Ok(format!(
+                    "No changes: {} already has the requested content",
+                    path.strip_prefix(root).unwrap_or(path).display()
+                ));
+            }
             if name == "write_file" {
                 let before = (!prepared.is_new_file()).then(|| prepared.before_text());
                 Ok(write_file_result_with_diff(path, root, before, after))
@@ -11177,11 +11204,10 @@ fn scan_prompt_context_files(root: &Path, filename: &str) -> PromptContextScan {
             let content_hash = sha256_hex_bytes(content.as_bytes());
             let trimmed = content.trim();
             if !trimmed.is_empty() {
-                let display = dir.strip_prefix(root).unwrap_or(dir).display();
-                let label = if display.to_string().is_empty() {
+                let label = if dir == root {
                     ".".to_string()
                 } else {
-                    format!("/{display}")
+                    dir.display().to_string()
                 };
                 scan.sections
                     .push((label, candidate, trimmed.to_string(), content_hash));
@@ -14385,6 +14411,7 @@ struct Agent {
     // (history len, history chars) at the last session autosave; lets
     // non-critical checkpoints skip rewriting an unchanged transcript.
     last_checkpoint_signature: Option<(usize, usize)>,
+    agy_session: Option<agy_acp::AgySession>,
 }
 
 fn pack_runtime_invocation_exposes_content(invocation: &pack_runtime::RuntimeInvocation) -> bool {
@@ -14606,6 +14633,7 @@ impl Agent {
             image_budget_this_turn: image::ImageBudget::default(),
             turn_image_cache: Mutex::default(),
             last_checkpoint_signature: None,
+            agy_session: None,
         })
     }
 
@@ -14760,7 +14788,12 @@ impl Agent {
         self.sink = sink;
     }
 
+    pub(crate) fn reset_agy_session(&mut self) {
+        self.agy_session = None;
+    }
+
     fn apply_runtime_provider(&mut self, resolved: ResolvedProviderConfig) {
+        self.reset_agy_session();
         self.provider_id = resolved.profile.id.clone();
         self.api_provider = request_contract_for_profile(&resolved.profile).api_provider();
         self.provider_profile = Some(resolved.profile);
@@ -14983,6 +15016,10 @@ impl Agent {
     }
 
     fn chat_reasoning_replay_start(&self) -> Option<usize> {
+        self.chat_reasoning_replay_start_for(&self.history)
+    }
+
+    fn chat_reasoning_replay_start_for(&self, messages: &[Message]) -> Option<usize> {
         let has_tools = self.model_supports_tools()
             && (!self.tools.is_empty()
                 || self
@@ -14990,10 +15027,19 @@ impl Agent {
                     .as_ref()
                     .is_some_and(|runtime| runtime.all_tools().next().is_some()));
         if self.deepseek_chat_enabled() && has_tools {
-            Some(self.reasoning_route_start())
+            let route_start = messages
+                .iter()
+                .rposition(|message| {
+                    message.role == "user"
+                        && message.content.iter().any(|block| {
+                            matches!(block, Block::Text { text } if text.starts_with(PROVIDER_ROUTE_CONTINUATION_PREFIX))
+                        })
+                })
+                .map_or(0, |index| index + 1);
+            Some(route_start)
         } else if self.local_llama_reasoning_enabled() {
             Some(
-                self.history
+                messages
                     .iter()
                     .rposition(is_fresh_user_prompt_message)
                     .unwrap_or(0),
@@ -15481,7 +15527,10 @@ impl Agent {
         {
             return None;
         }
-        self.thinking_effort = ThinkingEffort::Medium;
+        self.set_thinking_effort(ThinkingEffort::Medium);
+        self.sink.emit(AgentEvent::ThinkingEffortChanged {
+            effort: self.thinking_effort,
+        });
         Some(format!(
             "runtime model mitigation: {} implementation phase uses medium effort to favor concrete tool calls over analysis narration; keep xhigh for review/debug phases.",
             self.model
@@ -15766,6 +15815,9 @@ impl Agent {
     /// Pre-warm the TCP+TLS connection to the provider API by sending a
     /// lightweight request. The actual API call will reuse the warm connection.
     fn prewarm_connection(&self) {
+        if self.request_contract() == RequestContract::AcpStdio {
+            return;
+        }
         let client = self.client.get_or_init(build_provider_http_client).clone();
         let url = provider_request_url(&self.base_url, self.request_contract());
         // Fire-and-forget HEAD request to warm TLS
@@ -15911,6 +15963,7 @@ impl Agent {
             self.seat_summary = None;
         }
         self.suppress_pack_activation = false;
+        self.reset_agy_session();
         self.sandbox_root = root;
         self.session_id = session_id;
         self.shelf_registry = shelves::ShelfRegistry::discover(&self.sandbox_root);
@@ -18133,6 +18186,9 @@ impl Agent {
                     Ok((url, bytes))
                 }
             }
+            RequestContract::AcpStdio => {
+                anyhow::bail!("agy uses ACP stdio transport, not HTTP streaming requests")
+            }
         }
     }
 
@@ -18147,6 +18203,9 @@ impl Agent {
                     .await
             }
             RequestContract::AnthropicMessages => self.read_stream(resp).await,
+            RequestContract::AcpStdio => {
+                anyhow::bail!("agy uses ACP stdio transport, not HTTP SSE responses")
+            }
         }
     }
 
@@ -18379,6 +18438,7 @@ impl Agent {
         }
         match self.save_latest_session() {
             Ok(path) => {
+                self.reset_agy_session();
                 self.last_checkpoint_at = Some(std::time::Instant::now());
                 self.last_checkpoint_signature = Some(signature);
                 self.append_latest_log(
@@ -18616,6 +18676,7 @@ impl Agent {
             };
         }
         self.refresh_context_window();
+        self.reset_agy_session();
         self.system = system;
         self.allowed.clear();
         self.session_usage = usage;
@@ -18700,6 +18761,7 @@ impl Agent {
             if self.session_enabled {
                 self.save_latest_session()
                     .context("persisting reconciled tool results before provider use")?;
+                self.reset_agy_session();
                 self.last_checkpoint_at = Some(std::time::Instant::now());
                 self.last_checkpoint_signature = Some((self.history.len(), self.history_chars()));
             }
@@ -18770,8 +18832,12 @@ impl Agent {
     }
 
     fn history_chars(&self) -> usize {
-        let reasoning_replay_start = self.chat_reasoning_replay_start();
-        self.history
+        self.history_chars_for(&self.history)
+    }
+
+    pub(crate) fn history_chars_for(&self, messages: &[Message]) -> usize {
+        let reasoning_replay_start = self.chat_reasoning_replay_start_for(messages);
+        messages
             .iter()
             .enumerate()
             .map(|(message_index, m)| {
@@ -19136,54 +19202,111 @@ impl Agent {
                 .required_anthropic_thinking_for_model(&model, ThinkingEffort::Low)
                 .is_some();
         let max_tokens = compact_summary_max_tokens(self.thinking_effort, thinking);
-        let bytes = if contract.is_responses() {
-            serde_json::to_vec(&build_responses_summary_body(
+        let pricing = self
+            .provider_profile
+            .as_ref()
+            .and_then(|profile| resolve_model_spec(profile, &model).pricing)
+            .as_ref()
+            .map_or_else(
+                || {
+                    usage_pricing_for(
+                        &self.provider_id,
+                        contract.api_provider(),
+                        &self.base_url,
+                        &model,
+                    )
+                },
+                |pricing| usage_pricing_from_env(UsagePricing::from(pricing)),
+            );
+        let override_wire_cost = provider_cost_estimate_overrides_wire_cost(
+            &self.provider_id,
+            contract.api_provider(),
+            &model,
+        );
+        let input_tokens = (user_text.len() as u64).div_ceil(4).max(1);
+        if contract == RequestContract::AcpStdio {
+            if user_text.len() > PROVIDER_JSON_BODY_CAP {
+                anyhow::bail!("summary request exceeded byte limit");
+            }
+            let binary = agy_acp::resolve_agy_binary().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "agy CLI binary not found on PATH. Install Antigravity CLI (`agy`) or set DEXT_AGY_PATH."
+                )
+            })?;
+            return Ok(compaction::SummaryRequest {
+                transport: compaction::SummaryTransport::Acp(agy_acp::AcpSummaryRequest {
+                    binary,
+                    model: model.clone(),
+                    system_prompt: COMPACT_SYSTEM.to_string(),
+                    user_text,
+                    first_byte: self.first_byte_timeout(),
+                    idle: self.stream_idle_timeout(),
+                }),
                 contract,
-                &model,
-                &user_text,
-                effort.as_deref(),
-                self.reasoning_mode_for_model(&model),
-                max_tokens,
-            ))?
-        } else if contract == RequestContract::OpenAiChatCompletions {
-            let (max_tokens, max_completion_tokens) =
-                oai_output_token_caps(&self.provider_id, &model, max_tokens);
-            serde_json::to_vec(&OaiRequest {
-                model: &model,
-                max_tokens,
-                max_completion_tokens,
-                messages: vec![
-                    OaiMessage {
-                        role: "system".into(),
-                        content: Some(Value::String(COMPACT_SYSTEM.into())),
-                        reasoning_content: None,
-                        tool_calls: None,
-                        tool_call_id: None,
-                    },
-                    OaiMessage {
-                        role: "user".into(),
-                        content: Some(Value::String(user_text.clone())),
-                        reasoning_content: None,
-                        tool_calls: None,
-                        tool_call_id: None,
-                    },
-                ],
-                tools: Vec::new(),
-                stream: false,
-                stream_options: None,
-                reasoning_effort: None,
-                thinking: self
-                    .deepseek_chat_enabled()
-                    .then_some(DeepSeekThinking { r#type: "disabled" }),
-                grammar: None,
-                chat_template_kwargs: compact_summary_chat_template_kwargs(
-                    &self.provider_id,
-                    self.route_api_provider(),
-                    &self.base_url,
-                ),
-            })?
-        } else {
-            self.build_anthropic_summary_request(&model, &user_text, max_tokens)?
+                first_byte: self.first_byte_timeout(),
+                idle: self.stream_idle_timeout(),
+                provider: self.provider_id.clone(),
+                model,
+                pricing,
+                pricing_override: pricing_env_override_is_set(),
+                override_wire_cost,
+                input_tokens,
+                speculative: false,
+            });
+        }
+        let bytes = match contract {
+            RequestContract::OpenAiResponses | RequestContract::ChatGptResponses => {
+                serde_json::to_vec(&build_responses_summary_body(
+                    contract,
+                    &model,
+                    &user_text,
+                    effort.as_deref(),
+                    self.reasoning_mode_for_model(&model),
+                    max_tokens,
+                ))?
+            }
+            RequestContract::OpenAiChatCompletions => {
+                let (max_tokens, max_completion_tokens) =
+                    oai_output_token_caps(&self.provider_id, &model, max_tokens);
+                serde_json::to_vec(&OaiRequest {
+                    model: &model,
+                    max_tokens,
+                    max_completion_tokens,
+                    messages: vec![
+                        OaiMessage {
+                            role: "system".into(),
+                            content: Some(Value::String(COMPACT_SYSTEM.into())),
+                            reasoning_content: None,
+                            tool_calls: None,
+                            tool_call_id: None,
+                        },
+                        OaiMessage {
+                            role: "user".into(),
+                            content: Some(Value::String(user_text.clone())),
+                            reasoning_content: None,
+                            tool_calls: None,
+                            tool_call_id: None,
+                        },
+                    ],
+                    tools: Vec::new(),
+                    stream: false,
+                    stream_options: None,
+                    reasoning_effort: None,
+                    thinking: self
+                        .deepseek_chat_enabled()
+                        .then_some(DeepSeekThinking { r#type: "disabled" }),
+                    grammar: None,
+                    chat_template_kwargs: compact_summary_chat_template_kwargs(
+                        &self.provider_id,
+                        self.route_api_provider(),
+                        &self.base_url,
+                    ),
+                })?
+            }
+            RequestContract::AnthropicMessages => {
+                self.build_anthropic_summary_request(&model, &user_text, max_tokens)?
+            }
+            RequestContract::AcpStdio => unreachable!("handled above"),
         };
         if bytes.len() > PROVIDER_JSON_BODY_CAP {
             anyhow::bail!("summary request exceeded byte limit");
@@ -19210,30 +19333,11 @@ impl Agent {
             subscription.then_some(self.claude_session_id.as_str()),
         )?
         .build()?;
-        let pricing = self
-            .provider_profile
-            .as_ref()
-            .and_then(|profile| resolve_model_spec(profile, &model).pricing)
-            .as_ref()
-            .map_or_else(
-                || {
-                    usage_pricing_for(
-                        &self.provider_id,
-                        contract.api_provider(),
-                        &self.base_url,
-                        &model,
-                    )
-                },
-                |pricing| usage_pricing_from_env(UsagePricing::from(pricing)),
-            );
-        let override_wire_cost = provider_cost_estimate_overrides_wire_cost(
-            &self.provider_id,
-            contract.api_provider(),
-            &model,
-        );
         Ok(compaction::SummaryRequest {
-            client: self.http_client().clone(),
-            request,
+            transport: compaction::SummaryTransport::Http {
+                client: self.http_client().clone(),
+                request,
+            },
             contract,
             first_byte: self.first_byte_timeout(),
             idle: self.stream_idle_timeout(),
@@ -19242,7 +19346,7 @@ impl Agent {
             pricing,
             pricing_override: pricing_env_override_is_set(),
             override_wire_cost,
-            input_tokens: (user_text.len() as u64).div_ceil(4).max(1),
+            input_tokens,
             speculative: false,
         })
     }
@@ -19424,6 +19528,7 @@ impl Agent {
             self.history = old;
             return Err(error).context("persisting compacted history before application");
         }
+        self.reset_agy_session();
         self.last_checkpoint_at = Some(std::time::Instant::now());
         self.last_checkpoint_signature = Some((self.history.len(), self.history_chars()));
 
@@ -19655,6 +19760,12 @@ impl Agent {
             self.append_latest_log("model_mitigation", &note);
         }
 
+        if self.request_contract() == RequestContract::AcpStdio && !agy_acp::agy_binary_available()
+        {
+            anyhow::bail!(
+                "agy CLI binary not found on PATH. Install Antigravity CLI (`agy`) or set DEXT_AGY_PATH."
+            );
+        }
         if self.provider_requires_api_key && self.api_key.trim().is_empty() {
             anyhow::bail!(
                 "missing credentials for provider '{}'. run `/login {}` in REPL or `dext auth login {}`.",
@@ -19785,213 +19896,221 @@ impl Agent {
             // are allowed per request round. Neither invalid call is executed.
             let mut context_overflow_compact_attempted = false;
             let mut malformed_tool_call_recovery_attempted = false;
-            let parsed_stream = 'stream_retry: loop {
-                let wire_tools = self.wire_tools();
-                let (url, req_body) = self.build_streaming_request_interruptible(
+            let parsed_stream = if self.request_contract() == RequestContract::AcpStdio {
+                self.run_agy_acp_turn(
                     &sys_stable,
                     &sys_env,
-                    &sys_blocks,
-                    &wire_tools,
-                    chatgpt_session_id.as_deref().unwrap_or("dext"),
                     request_effort_override,
-                )?;
-                let req_body = provider::ProviderRequestBody::encode(
-                    self.request_contract(),
-                    req_body,
-                    &self.interrupt,
-                )?;
-                if req_body.gzip {
-                    self.append_latest_log(
-                        "provider_request_encoding",
-                        &format!(
-                            "contract={} encoding=gzip json_bytes={} wire_bytes={}",
-                            self.request_contract().as_str(),
-                            req_body.json_bytes,
-                            req_body.bytes.len()
-                        ),
-                    );
-                }
-                stream_attempt += 1;
-                if stream_attempt > 1 && !self.quiet_stream_events {
-                    self.sink.emit(AgentEvent::ThinkingPreviewDiscarded);
-                }
-                let mut attempt: u32 = 0;
-                let resp = loop {
-                    if self.interrupt.load(Ordering::SeqCst) {
-                        anyhow::bail!("interrupted by user before provider response");
-                    }
-                    attempt += 1;
-                    let builder = self
-                        .provider_post(&url)?
-                        .header("content-type", "application/json")
-                        .header("accept", "text/event-stream");
-                    let extended_anthropic_cache = self.request_contract()
-                        == RequestContract::AnthropicMessages
-                        && extended_prompt_cache_ttl().is_some()
-                        && self.model_supports_prompt_cache();
-                    let anthropic_subscription = self.anthropic_subscription_active();
-                    let request_session_id = if anthropic_subscription {
-                        Some(self.claude_session_id.as_str())
-                    } else {
-                        chatgpt_session_id.as_deref()
-                    };
-                    let req = apply_provider_headers(
-                        req_body.apply(builder),
-                        self.request_contract(),
-                        &self.api_key,
-                        self.provider_profile.as_ref().is_some_and(|profile| {
-                            is_official_kimi_profile(profile, &self.base_url)
-                        }),
-                        anthropic_subscription,
-                        extended_anthropic_cache,
-                        request_session_id,
+                    &mut iterations,
+                    &turn_id,
+                    objective.apply_fixes_allowed(),
+                    &mut turn_state,
+                    &mut denied_signatures,
+                    &mut hooks_approval_decided,
+                    &mut hooks_approved,
+                    &mut action_contract_must_mutate,
+                    &mut action_contract_no_mutation_turns,
+                )
+                .await?
+            } else {
+                'stream_retry: loop {
+                    let wire_tools = self.wire_tools();
+                    let (url, req_body) = self.build_streaming_request_interruptible(
+                        &sys_stable,
+                        &sys_env,
+                        &sys_blocks,
+                        &wire_tools,
+                        chatgpt_session_id.as_deref().unwrap_or("dext"),
+                        request_effort_override,
                     )?;
-                    let applied = try_apply_runtime_controls_for_stream(self);
-                    if applied.aborted_stream {
-                        break 'stream_retry ParsedProviderStream::stopped("runtime_control");
+                    let req_body = provider::ProviderRequestBody::encode(
+                        self.request_contract(),
+                        req_body,
+                        &self.interrupt,
+                    )?;
+                    if req_body.gzip {
+                        self.append_latest_log(
+                            "provider_request_encoding",
+                            &format!(
+                                "contract={} encoding=gzip json_bytes={} wire_bytes={}",
+                                self.request_contract().as_str(),
+                                req_body.json_bytes,
+                                req_body.bytes.len()
+                            ),
+                        );
                     }
-                    let mut interrupt_ticker =
-                        tokio::time::interval(std::time::Duration::from_millis(25));
-                    let first_byte_timeout = self.first_byte_timeout();
-                    let first_byte_deadline = tokio::time::sleep(first_byte_timeout);
-                    tokio::pin!(first_byte_deadline);
-                    let send = req.send();
-                    tokio::pin!(send);
-                    let res = loop {
-                        tokio::select! {
-                            _ = async {
-                                loop {
-                                    if self.interrupt.load(Ordering::SeqCst) {
-                                        break;
-                                    }
-                                    interrupt_ticker.tick().await;
-                                }
-                            } => anyhow::bail!("interrupted by user before provider response"),
-                            msg = queued_runtime_control_waiter(&mut self.runtime_control_rx) => {
-                                let runtime_control = apply_runtime_control_for_stream(self, msg);
-                                if runtime_control.aborted_stream {
-                                    break 'stream_retry ParsedProviderStream::stopped("runtime_control");
-                                }
-                                continue;
-                            },
-                            res = &mut send => {
-                                break res.map_err(ProviderTransportError::Request)
-                            },
-                            _ = &mut first_byte_deadline => {
-                                break Err(ProviderTransportError::FirstByteTimeout(first_byte_timeout))
-                            },
+                    stream_attempt += 1;
+                    if stream_attempt > 1 && !self.quiet_stream_events {
+                        self.sink.emit(AgentEvent::ThinkingPreviewDiscarded);
+                    }
+                    let mut attempt: u32 = 0;
+                    let resp = loop {
+                        if self.interrupt.load(Ordering::SeqCst) {
+                            anyhow::bail!("interrupted by user before provider response");
                         }
-                    };
-                    match res {
-                        Ok(r) if r.status().is_success() => break r,
-                        Ok(r) => {
-                            let status = r.status();
-                            let code = status.as_u16();
-                            let retry_after = r
-                                .headers()
-                                .get("retry-after")
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|s| s.parse::<u64>().ok());
-                            let text = read_provider_error_body(r, self.stream_idle_timeout())
-                                .await
-                                .unwrap_or_else(|error| {
-                                    format!("[provider error body unavailable: {error}]")
-                                });
-                            self.record_provider_http_failure(status, &text, retry_after);
-                            let plan = orchestrator::classify_http_failure(code, &text);
+                        attempt += 1;
+                        let builder = self
+                            .provider_post(&url)?
+                            .header("content-type", "application/json")
+                            .header("accept", "text/event-stream");
+                        let extended_anthropic_cache = self.request_contract()
+                            == RequestContract::AnthropicMessages
+                            && extended_prompt_cache_ttl().is_some()
+                            && self.model_supports_prompt_cache();
+                        let anthropic_subscription = self.anthropic_subscription_active();
+                        let request_session_id = if anthropic_subscription {
+                            Some(self.claude_session_id.as_str())
+                        } else {
+                            chatgpt_session_id.as_deref()
+                        };
+                        let req = apply_provider_headers(
+                            req_body.apply(builder),
+                            self.request_contract(),
+                            &self.api_key,
+                            self.provider_profile.as_ref().is_some_and(|profile| {
+                                is_official_kimi_profile(profile, &self.base_url)
+                            }),
+                            anthropic_subscription,
+                            extended_anthropic_cache,
+                            request_session_id,
+                        )?;
+                        let applied = try_apply_runtime_controls_for_stream(self);
+                        if applied.aborted_stream {
+                            break 'stream_retry ParsedProviderStream::stopped("runtime_control");
+                        }
+                        let mut interrupt_ticker =
+                            tokio::time::interval(std::time::Duration::from_millis(25));
+                        let first_byte_timeout = self.first_byte_timeout();
+                        let first_byte_deadline = tokio::time::sleep(first_byte_timeout);
+                        tokio::pin!(first_byte_deadline);
+                        let send = req.send();
+                        tokio::pin!(send);
+                        let res = loop {
+                            tokio::select! {
+                                _ = async {
+                                    loop {
+                                        if self.interrupt.load(Ordering::SeqCst) {
+                                            break;
+                                        }
+                                        interrupt_ticker.tick().await;
+                                    }
+                                } => anyhow::bail!("interrupted by user before provider response"),
+                                msg = queued_runtime_control_waiter(&mut self.runtime_control_rx) => {
+                                    let runtime_control = apply_runtime_control_for_stream(self, msg);
+                                    if runtime_control.aborted_stream {
+                                        break 'stream_retry ParsedProviderStream::stopped("runtime_control");
+                                    }
+                                    continue;
+                                },
+                                res = &mut send => {
+                                    break res.map_err(ProviderTransportError::Request)
+                                },
+                                _ = &mut first_byte_deadline => {
+                                    break Err(ProviderTransportError::FirstByteTimeout(first_byte_timeout))
+                                },
+                            }
+                        };
+                        match res {
+                            Ok(r) if r.status().is_success() => break r,
+                            Ok(r) => {
+                                let status = r.status();
+                                let code = status.as_u16();
+                                let retry_after = r
+                                    .headers()
+                                    .get("retry-after")
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(|s| s.trim().parse::<u64>().ok());
+                                let text = read_provider_error_body(r, self.stream_idle_timeout())
+                                    .await
+                                    .unwrap_or_else(|error| {
+                                        format!("[provider error body unavailable: {error}]")
+                                    });
+                                self.record_provider_http_failure(status, &text, retry_after);
+                                let plan = orchestrator::classify_http_failure(code, &text);
 
-                            if matches!(code, 400 | 500)
-                                && stream_attempt < MAX_STREAM_ATTEMPTS
-                                && !provider_workaround_used
-                                && is_provider_tool_result_id_bug(&text)
-                                && self.rewrite_latest_tool_results_as_text_fallback()
-                            {
-                                provider_workaround_used = true;
-                                workaround_fired_this_turn = true;
-                                self.append_latest_log(
+                                if matches!(code, 400 | 500)
+                                    && stream_attempt < MAX_STREAM_ATTEMPTS
+                                    && !provider_workaround_used
+                                    && is_provider_tool_result_id_bug(&text)
+                                    && self.rewrite_latest_tool_results_as_text_fallback()
+                                {
+                                    provider_workaround_used = true;
+                                    workaround_fired_this_turn = true;
+                                    self.append_latest_log(
                                 "provider_workaround",
                                 "flattened latest tool_result blocks to plain text after provider tool_result-id bug",
                             );
-                                self.sink.emit(AgentEvent::Warn(
+                                    self.sink.emit(AgentEvent::Warn(
                                 "[provider workaround] recovered from tool_result parsing bug; retrying request"
                                     .to_string(),
                             ));
-                                continue 'stream_retry;
-                            }
-
-                            if !context_overflow_compact_attempted
-                                && stream_attempt < MAX_STREAM_ATTEMPTS
-                                && matches!(code, 400 | 413)
-                                && orchestrator::stream_error_is_context_overflow(&text)
-                            {
-                                context_overflow_compact_attempted = true;
-                                if self.compact_for_context_overflow("http", &text).await {
                                     continue 'stream_retry;
                                 }
-                            }
 
-                            if !plan.retry || attempt >= MAX_HTTP_ATTEMPTS {
-                                let error = http_status_error(status, &text);
-                                let error = if plan.retry {
-                                    format!(
-                                        "{error}\nProvider retry budget exhausted after {attempt} attempts on {}/{}. Retry later or select another route with /provider or /model.",
-                                        self.provider_id, self.model
-                                    )
-                                } else {
-                                    error
-                                };
-                                self.append_latest_log(
-                                    "http_error",
-                                    &format!("kind={} {error}", plan.label()),
-                                );
-                                anyhow::bail!(error);
-                            }
-                            let wait = retry_after
-                                .unwrap_or_else(|| jittered_backoff_secs(1u64 << (attempt - 1)));
-                            self.append_latest_log(
-                                "http_retry",
-                                &format!(
-                                    "attempt={attempt} kind={} status={} wait={wait}s",
-                                    plan.label(),
-                                    http_status_label(status)
-                                ),
-                            );
-                            let retry_reason =
-                                format!("{} HTTP {}", plan.label(), http_status_label(status));
-                            last_retry_reason = Some(retry_reason.clone());
-                            self.sink.emit(AgentEvent::HttpRetry {
-                                attempt,
-                                wait_secs: wait,
-                                reason: retry_reason,
-                            });
-                            turn_state.record_http_retry();
-                            emit_external_telemetry(self.sink.as_mut(), &turn_state);
-                            let runtime_controls = self.interrupt_aware_sleep(wait).await;
-                            if runtime_controls.aborted_stream {
-                                break 'stream_retry ParsedProviderStream::stopped(
-                                    "runtime_control",
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            let plan = orchestrator::classify_transport_failure(
-                                e.is_connect(),
-                                e.is_timeout(),
-                            );
-                            if plan.retry && attempt < MAX_HTTP_ATTEMPTS {
-                                let wait = jittered_backoff_secs(1u64 << (attempt - 1));
+                                if !context_overflow_compact_attempted
+                                    && stream_attempt < MAX_STREAM_ATTEMPTS
+                                    && matches!(code, 400 | 413)
+                                    && orchestrator::stream_error_is_context_overflow(&text)
+                                {
+                                    context_overflow_compact_attempted = true;
+                                    if self.compact_for_context_overflow("http", &text).await {
+                                        compacted_this_turn = true;
+                                        continue 'stream_retry;
+                                    }
+                                }
+
+                                const MAX_RETRY_AFTER_SECS: u64 = 120;
+                                if plan.retry
+                                    && let Some(secs) = retry_after
+                                    && secs > MAX_RETRY_AFTER_SECS
+                                {
+                                    let error = format!(
+                                        "{}\nProvider requested Retry-After {secs}s (exceeds {MAX_RETRY_AFTER_SECS}s retry cap) on {}/{}. Retry later or select another route with /provider or /model.",
+                                        http_status_error(status, &text),
+                                        self.provider_id,
+                                        self.model
+                                    );
+                                    self.append_latest_log(
+                                        "http_error",
+                                        &format!("kind={} {error}", plan.label()),
+                                    );
+                                    anyhow::bail!(error);
+                                }
+
+                                if !plan.retry || attempt >= MAX_HTTP_ATTEMPTS {
+                                    let error = http_status_error(status, &text);
+                                    let error = if plan.retry {
+                                        format!(
+                                            "{error}\nProvider retry budget exhausted after {attempt} attempts on {}/{}. Retry later or select another route with /provider or /model.",
+                                            self.provider_id, self.model
+                                        )
+                                    } else {
+                                        error
+                                    };
+                                    self.append_latest_log(
+                                        "http_error",
+                                        &format!("kind={} {error}", plan.label()),
+                                    );
+                                    anyhow::bail!(error);
+                                }
+                                let wait = retry_after.unwrap_or_else(|| {
+                                    jittered_backoff_secs(1u64 << (attempt - 1))
+                                });
                                 self.append_latest_log(
                                     "http_retry",
                                     &format!(
-                                        "attempt={attempt} kind={} err={e} wait={wait}s",
-                                        plan.label()
+                                        "attempt={attempt} kind={} status={} wait={wait}s",
+                                        plan.label(),
+                                        http_status_label(status)
                                     ),
                                 );
-                                last_retry_reason = Some(format!("{} {e}", plan.label()));
+                                let retry_reason =
+                                    format!("{} HTTP {}", plan.label(), http_status_label(status));
+                                last_retry_reason = Some(retry_reason.clone());
                                 self.sink.emit(AgentEvent::HttpRetry {
                                     attempt,
                                     wait_secs: wait,
-                                    reason: format!("{} {e}", plan.label()),
+                                    reason: retry_reason,
                                 });
                                 turn_state.record_http_retry();
                                 emit_external_telemetry(self.sink.as_mut(), &turn_state);
@@ -20001,80 +20120,111 @@ impl Agent {
                                         "runtime_control",
                                     );
                                 }
-                                continue;
                             }
-                            self.append_latest_log(
-                                "http_error",
-                                &format!("kind={} request failed: {e}", plan.label()),
-                            );
-                            return Err(e.into());
+                            Err(e) => {
+                                let plan = orchestrator::classify_transport_failure(
+                                    e.is_connect(),
+                                    e.is_timeout(),
+                                );
+                                if plan.retry && attempt < MAX_HTTP_ATTEMPTS {
+                                    let wait = jittered_backoff_secs(1u64 << (attempt - 1));
+                                    self.append_latest_log(
+                                        "http_retry",
+                                        &format!(
+                                            "attempt={attempt} kind={} err={e} wait={wait}s",
+                                            plan.label()
+                                        ),
+                                    );
+                                    last_retry_reason = Some(format!("{} {e}", plan.label()));
+                                    self.sink.emit(AgentEvent::HttpRetry {
+                                        attempt,
+                                        wait_secs: wait,
+                                        reason: format!("{} {e}", plan.label()),
+                                    });
+                                    turn_state.record_http_retry();
+                                    emit_external_telemetry(self.sink.as_mut(), &turn_state);
+                                    let runtime_controls = self.interrupt_aware_sleep(wait).await;
+                                    if runtime_controls.aborted_stream {
+                                        break 'stream_retry ParsedProviderStream::stopped(
+                                            "runtime_control",
+                                        );
+                                    }
+                                    continue;
+                                }
+                                self.append_latest_log(
+                                    "http_error",
+                                    &format!("kind={} request failed: {e}", plan.label()),
+                                );
+                                return Err(e.into());
+                            }
                         }
-                    }
-                };
+                    };
 
-                let runtime_control = try_apply_runtime_controls_for_stream(self);
-                if runtime_control.aborted_stream {
-                    break 'stream_retry ParsedProviderStream::stopped("runtime_control");
-                }
-                match self.parse_stream_response(resp).await {
-                    Ok(result) => {
-                        if let Some(reason) = stream_recovery_reason(
-                            self.request_contract(),
-                            result.stop_reason.as_deref(),
-                            result.unfinished_tool_calls,
-                        ) {
-                            self.record_provider_stream_failure(&format!(
-                                "provider returned an incomplete response ({reason})"
-                            ));
-                        } else {
-                            self.record_provider_success();
-                        }
-                        break 'stream_retry result;
-                    }
-                    Err(e)
-                        if stream_error_body(&e)
-                            .contains("runtime control changed active stream") =>
-                    {
+                    let runtime_control = try_apply_runtime_controls_for_stream(self);
+                    if runtime_control.aborted_stream {
                         break 'stream_retry ParsedProviderStream::stopped("runtime_control");
                     }
-                    Err(e) => {
-                        if self.interrupt.load(Ordering::SeqCst) {
-                            return Err(e);
-                        }
-                        let body = stream_error_body(&e);
-                        self.record_provider_stream_failure(&body);
-                        let plan = orchestrator::classify_stream_error(&body);
-                        let visible_text_streamed = self
-                            .partial_stream_text
-                            .as_ref()
-                            .is_some_and(|partial| !partial.text.is_empty());
-                        if !context_overflow_compact_attempted
-                            && stream_attempt < MAX_STREAM_ATTEMPTS
-                            && !visible_text_streamed
-                            && orchestrator::stream_error_is_context_overflow(&body)
-                        {
-                            context_overflow_compact_attempted = true;
-                            if self.compact_for_context_overflow("stream", &body).await {
-                                continue 'stream_retry;
-                            }
-                        }
-                        if !malformed_tool_call_recovery_attempted
-                            && stream_attempt < MAX_STREAM_ATTEMPTS
-                            && !visible_text_streamed
-                            && malformed_responses_tool_arguments_error(
+                    match self.parse_stream_response(resp).await {
+                        Ok(result) => {
+                            if let Some(reason) = stream_recovery_reason(
                                 self.request_contract(),
-                                &body,
-                            )
-                        {
-                            malformed_tool_call_recovery_attempted = true;
-                            let before_chars = self.history_chars();
-                            let compacted = if self.find_compact_split().is_some() {
-                                self.compact().await.is_ok() && self.history_chars() < before_chars
+                                result.stop_reason.as_deref(),
+                                result.unfinished_tool_calls,
+                            ) {
+                                self.record_provider_stream_failure(&format!(
+                                    "provider returned an incomplete response ({reason})"
+                                ));
                             } else {
-                                false
-                            };
-                            compacted_this_turn |= compacted;
-                            self.append_latest_log(
+                                self.record_provider_success();
+                            }
+                            break 'stream_retry result;
+                        }
+                        Err(e)
+                            if stream_error_body(&e)
+                                .contains("runtime control changed active stream") =>
+                        {
+                            break 'stream_retry ParsedProviderStream::stopped("runtime_control");
+                        }
+                        Err(e) => {
+                            if self.interrupt.load(Ordering::SeqCst) {
+                                return Err(e);
+                            }
+                            let body = stream_error_body(&e);
+                            self.record_provider_stream_failure(&body);
+                            let plan = orchestrator::classify_stream_error(&body);
+                            let visible_text_streamed = self
+                                .partial_stream_text
+                                .as_ref()
+                                .is_some_and(|partial| !partial.text.is_empty());
+                            if !context_overflow_compact_attempted
+                                && stream_attempt < MAX_STREAM_ATTEMPTS
+                                && !visible_text_streamed
+                                && orchestrator::stream_error_is_context_overflow(&body)
+                            {
+                                context_overflow_compact_attempted = true;
+                                if self.compact_for_context_overflow("stream", &body).await {
+                                    compacted_this_turn = true;
+                                    continue 'stream_retry;
+                                }
+                            }
+                            if !malformed_tool_call_recovery_attempted
+                                && stream_attempt < MAX_STREAM_ATTEMPTS
+                                && !visible_text_streamed
+                                && malformed_responses_tool_arguments_error(
+                                    self.request_contract(),
+                                    &body,
+                                )
+                            {
+                                malformed_tool_call_recovery_attempted = true;
+                                let before_chars = self.history_chars();
+                                let compacted = if self.find_compact_split().is_some() {
+                                    self.compact().await.is_ok()
+                                        && self.history_chars() < before_chars
+                                } else {
+                                    false
+                                };
+                                compacted_this_turn |= compacted;
+                                self.append_latest_log(
                                 "malformed_tool_call_recovery",
                                 &format!(
                                     "compacted={compacted} history_chars={before_chars}->{} body={}",
@@ -20082,65 +20232,68 @@ impl Agent {
                                     summarize_inline(&body, 240)
                                 ),
                             );
-                            self.sink.emit(AgentEvent::Warn(if compacted {
+                                self.sink.emit(AgentEvent::Warn(if compacted {
                                 "[provider recovery] ChatGPT returned malformed function arguments; compacted history and retrying once"
                                     .to_string()
                             } else {
                                 "[provider recovery] ChatGPT returned malformed function arguments; retrying once without executing the invalid call"
                                     .to_string()
                             }));
-                            self.partial_stream_text = None;
-                            continue 'stream_retry;
-                        }
-                        let partial_preserved = self.preserve_interrupted_stream();
-                        if plan.retry && stream_attempt < MAX_STREAM_ATTEMPTS {
-                            if partial_preserved {
-                                self.history.push(Message {
+                                self.partial_stream_text = None;
+                                continue 'stream_retry;
+                            }
+                            let partial_preserved = self.preserve_interrupted_stream();
+                            if plan.retry && stream_attempt < MAX_STREAM_ATTEMPTS {
+                                if partial_preserved {
+                                    self.history.push(Message {
                                     role: "user".to_string(),
                                     content: vec![Block::Text {
                                         text: "[runtime-note] The provider stream was interrupted. The preceding partial response is incomplete, not a completed answer. No tool calls from that failed response were executed. Earlier completed tool results remain valid. Continue from the saved history without repeating completed work or analysis; make the next concise tool call or finish the answer.".to_string(),
                                     }],
                                 });
-                                self.checkpoint_latest_session("after_stream_continuation_note");
-                            }
-                            let wait = jittered_backoff_secs(1u64 << (stream_attempt - 1));
-                            self.append_latest_log(
+                                    self.checkpoint_latest_session(
+                                        "after_stream_continuation_note",
+                                    );
+                                }
+                                let wait = jittered_backoff_secs(1u64 << (stream_attempt - 1));
+                                self.append_latest_log(
                                 "stream_retry",
                                 &format!(
                                     "attempt={stream_attempt} kind={} route={}/{} contract={} partial_preserved={partial_preserved} wait={wait}s body={body}",
                                     plan.label(), self.provider_id, self.model, self.request_contract().as_str()
                                 ),
                             );
-                            last_retry_reason = Some(format!("{} stream error", plan.label()));
-                            self.sink.emit(AgentEvent::HttpRetry {
-                                attempt: stream_attempt,
-                                wait_secs: wait,
-                                reason: format!("{} stream error", plan.label()),
-                            });
-                            turn_state.record_http_retry();
-                            emit_external_telemetry(self.sink.as_mut(), &turn_state);
-                            let runtime_controls = self.interrupt_aware_sleep(wait).await;
-                            if runtime_controls.aborted_stream {
-                                break 'stream_retry ParsedProviderStream::stopped(
-                                    "runtime_control",
-                                );
+                                last_retry_reason = Some(format!("{} stream error", plan.label()));
+                                self.sink.emit(AgentEvent::HttpRetry {
+                                    attempt: stream_attempt,
+                                    wait_secs: wait,
+                                    reason: format!("{} stream error", plan.label()),
+                                });
+                                turn_state.record_http_retry();
+                                emit_external_telemetry(self.sink.as_mut(), &turn_state);
+                                let runtime_controls = self.interrupt_aware_sleep(wait).await;
+                                if runtime_controls.aborted_stream {
+                                    break 'stream_retry ParsedProviderStream::stopped(
+                                        "runtime_control",
+                                    );
+                                }
+                                continue 'stream_retry;
                             }
-                            continue 'stream_retry;
-                        }
-                        self.append_latest_log(
+                            self.append_latest_log(
                             "stream_error",
                             &format!(
                                 "kind={} route={}/{} contract={} attempts={stream_attempt} partial_preserved={partial_preserved} {body}",
                                 plan.label(), self.provider_id, self.model, self.request_contract().as_str()
                             ),
                         );
-                        if plan.retry {
-                            return Err(e.context(format!(
+                            if plan.retry {
+                                return Err(e.context(format!(
                                 "Provider stream retry budget exhausted after {stream_attempt} attempts on {}/{}. Interrupted tool calls were not executed. Retry with `continue` or select another route with /provider or /model",
                                 self.provider_id, self.model
                             )));
+                            }
+                            return Err(e);
                         }
-                        return Err(e);
                     }
                 }
             };
@@ -20197,6 +20350,15 @@ impl Agent {
                 self.context_mode,
             ) {
                 self.checkpoint_latest_session("after_assistant_message");
+            }
+
+            if let Some(session) = self.agy_session.as_mut() {
+                session.mark_history_delivered(self.history.len());
+            }
+            if self.request_contract() == RequestContract::AcpStdio
+                && stop_reason.as_deref() == Some("refusal")
+            {
+                break;
             }
 
             let tool_calls: Vec<(String, String, Value)> = blocks
@@ -20884,7 +21046,7 @@ impl Agent {
             self.sink.emit(AgentEvent::TextBlockComplete(display));
             self.sink.emit(AgentEvent::ThinkingPreviewCommitted);
             self.sink.emit(AgentEvent::Warn(
-                "[provider stream interrupted] Partial response retained as incomplete; no calls from the failed response were executed.".to_string(),
+                "[provider stream interrupted] Partial response retained as incomplete. Already completed tool calls remain recorded.".to_string(),
             ));
         }
         true
@@ -21430,7 +21592,7 @@ fn analyze_session_history(header: &SessionHeader, history: &[Message]) -> Sessi
     };
     let base_url = match header.provenance.api_provider {
         ApiProvider::Anthropic => "https://api.anthropic.com",
-        ApiProvider::OpenAi | ApiProvider::ChatGpt => "",
+        ApiProvider::OpenAi | ApiProvider::ChatGpt | ApiProvider::Agy => "",
     };
     let model = if header.provenance.model.is_empty() {
         &header.model
@@ -22516,6 +22678,7 @@ fn doctor_report_with_overrides(
         ("awk", false),
         ("fzf", false),
         ("in2csv", false),
+        ("agy", false),
     ] {
         if binary_on_path(name) {
             findings.push(DoctorFinding::ok(format!("tool {name}"), "on PATH"));
@@ -23457,6 +23620,7 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
         }
         "reset" => {
             let n = agent.history.len();
+            let mut reset_failed = false;
             if agent.session_enabled {
                 let reset_result = if let Some(seat) = &agent.seat {
                     seats::remove_session_and_clear_if_matches(
@@ -23474,16 +23638,25 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
                 };
                 if let Err(error) = reset_result {
                     let _ = writeln!(w, "[err] could not reset session: {error:#}");
-                    return Some(true);
+                    reset_failed = true;
                 }
             }
-            agent.invalidate_background("clear");
-            agent.history.clear();
-            if let Ok(mut cache) = agent.read_cache.lock() {
-                cache.clear();
+            if !reset_failed {
+                agent.invalidate_background("clear");
+                agent.reset_agy_session();
+                agent.history.clear();
+                agent.work_ledger = WorkLedger::default();
+                agent.last_request_usage = Usage::default();
+                if let Ok(mut cache) = agent.read_cache.lock() {
+                    cache.clear();
+                }
+                agent.clear_pending_login();
+                agent.sink.emit(AgentEvent::HistoryContextUpdated {
+                    chars: 0,
+                    tokens: Some(0),
+                });
+                let _ = writeln!(w, "cleared {n} messages");
             }
-            agent.clear_pending_login();
-            let _ = writeln!(w, "cleared {n} messages");
         }
         "tools" => {
             if matches!(
@@ -23923,6 +24096,7 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
                     }
                 }) {
                     Ok(msg) => {
+                        agent.emit_runtime_provider_state();
                         let _ = writeln!(w, "{msg}");
                     }
                     Err(e) => {
@@ -23941,6 +24115,7 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
                 let _ = agent.reload_provider(None, false);
             }) {
                 Ok(msg) => {
+                    agent.emit_runtime_provider_state();
                     let _ = writeln!(w, "{msg}");
                     let _ = writeln!(w, "runtime: {}", agent.provider_status_line());
                 }
@@ -23956,7 +24131,7 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
             let mut changed = false;
             let raw = arg.to_ascii_lowercase();
             let next_effort = match raw.as_str() {
-                "" | "status" => None,
+                "" | "status" => Some(agent.thinking_effort()),
                 "next" | "+" => {
                     changed = true;
                     Some(agent.cycle_thinking_effort(1))
@@ -24299,6 +24474,18 @@ fn handle_slash(line: &str, agent: &mut Agent) -> Option<bool> {
                     );
                     agent.sink.emit(AgentEvent::ThinkingEffortChanged {
                         effort: agent.thinking_effort(),
+                    });
+                    agent.sink.emit(AgentEvent::ReasoningModeChanged {
+                        mode: agent.reasoning_mode(),
+                    });
+                    agent.sink.emit(AgentEvent::UsageUpdate {
+                        turn: Usage::default(),
+                        session: agent.session_usage,
+                    });
+                    agent.emit_runtime_provider_state();
+                    agent.sink.emit(AgentEvent::HistoryContextUpdated {
+                        chars: agent.history_chars(),
+                        tokens: Some(agent.estimated_context_tokens_from_history()),
                     });
                 }
                 Err(e) => {
@@ -25571,6 +25758,14 @@ pub(crate) fn parse_cli_options(argv: Vec<String>) -> Result<CliOptions> {
                 let value = arg.trim_start_matches("--resume=").trim();
                 if !value.is_empty() {
                     resume_selector = Some(value.to_string());
+                }
+            }
+            _ if arg.starts_with("--input=") => {
+                let value = arg.trim_start_matches("--input=").trim();
+                if value.eq_ignore_ascii_case("ndjson") {
+                    ndjson = true;
+                } else {
+                    anyhow::bail!("invalid --input '{value}' (expected ndjson)");
                 }
             }
             _ if arg.starts_with("--output=") => {

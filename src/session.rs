@@ -14,8 +14,13 @@ use crate::{
 };
 
 pub(crate) fn user_home_dir() -> PathBuf {
+    #[cfg(windows)]
     let home = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".to_string());
+    #[cfg(not(windows))]
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home)
 }
@@ -1156,12 +1161,56 @@ impl SessionStateLock {
 
     fn write_record(path: &Path, record: &SessionStateLockRecord) -> Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if let Some(container) = parent.parent() {
+                std::fs::create_dir_all(container)?;
+            }
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            match builder.create(parent) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+            if !std::fs::symlink_metadata(parent)?.is_dir() {
+                anyhow::bail!(
+                    "session state path is not a real directory: {}",
+                    parent.display()
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{
+                    MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+                };
+                let dir = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(parent)?;
+                let metadata = dir.metadata()?;
+                if metadata.uid() != unsafe { libc::geteuid() } {
+                    anyhow::bail!(
+                        "session state directory must be owned by the current user: {}",
+                        parent.display()
+                    );
+                }
+                if metadata.mode() & 0o777 != 0o700 {
+                    dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+                }
+            }
         }
         let data = serde_json::to_vec(record)?;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options
             .open(path)
             .with_context(|| format!("creating session state lock {}", path.display()))?;
         let write_result = file.write_all(&data).and_then(|_| file.sync_all());

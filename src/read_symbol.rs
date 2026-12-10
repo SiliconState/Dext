@@ -41,18 +41,23 @@ pub(crate) fn selector(input: &serde_json::Value) -> Result<Selector<'_>, String
         None if input["line"].is_null() => None,
         _ => return Err("line must be a positive integer".to_string()),
     };
-    match input.get("outline").map(serde_json::Value::as_bool) {
-        Some(None) => return Err("outline must be a boolean".to_string()),
-        Some(Some(true)) => {
-            if input.get("symbol").is_some() || input.get("line").is_some() {
-                return Err("outline cannot be combined with symbol or line".to_string());
+    match input.get("outline") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(value) => match value.as_bool() {
+            None => return Err("outline must be a boolean".to_string()),
+            Some(true) => {
+                if input.get("symbol").is_some_and(|v| !v.is_null())
+                    || input.get("line").is_some_and(|v| !v.is_null())
+                {
+                    return Err("outline cannot be combined with symbol or line".to_string());
+                }
+                if input.get("context").is_some_and(|v| !v.is_null()) {
+                    return Err("context is only supported for symbol or line".to_string());
+                }
+                return Ok(Selector::Outline);
             }
-            if input.get("context").is_some() {
-                return Err("context is only supported for symbol or line".to_string());
-            }
-            return Ok(Selector::Outline);
-        }
-        _ => {}
+            Some(false) => {}
+        },
     }
     match (symbol.filter(|s| !s.is_empty()), line) {
         (Some(symbol), None) => Ok(Selector::Symbol(symbol)),
@@ -1257,5 +1262,24 @@ impl Second { fn new() { /* } */ } }
         );
         let incomplete = rust("fn pending() {\n", Selector::Symbol("pending")).unwrap();
         assert!(incomplete.contains("incomplete Rust item"), "{incomplete}");
+    }
+
+    #[test]
+    fn selector_accepts_explicit_null_optional_fields() {
+        let input = serde_json::json!({
+            "path": "src/main.rs",
+            "outline": true,
+            "symbol": null,
+            "line": null,
+            "context": null
+        });
+        assert!(matches!(selector(&input), Ok(Selector::Outline)));
+        let sym = serde_json::json!({
+            "path": "src/main.rs",
+            "outline": null,
+            "symbol": "main",
+            "line": null
+        });
+        assert!(matches!(selector(&sym), Ok(Selector::Symbol("main"))));
     }
 }

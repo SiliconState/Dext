@@ -156,6 +156,40 @@ pub(crate) fn prepare_write_file(
     })
 }
 
+fn explain_old_string_not_found(path: &Path, content: &str, old: &str) -> String {
+    let base = format!("old_string not found in {}", path.display());
+    if (content.contains("\r\n") || old.contains("\r\n"))
+        && content
+            .replace("\r\n", "\n")
+            .contains(&old.replace("\r\n", "\n"))
+    {
+        return format!("{base} (line-ending mismatch: match found after normalizing CRLF to LF)");
+    }
+    let first_nonempty = old
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if first_nonempty.len() >= 4 {
+        let mut near = Vec::new();
+        for (idx, line) in content.lines().enumerate() {
+            if line.trim().contains(first_nonempty) {
+                near.push(format!("L{}: {}", idx + 1, line.trim()));
+                if near.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        if !near.is_empty() {
+            return format!(
+                "{base} (possible whitespace/indentation mismatch; similar line(s): {})",
+                near.join(" | ")
+            );
+        }
+    }
+    base
+}
+
 pub(crate) fn prepare_edit_file(
     root: &Path,
     path_str: &str,
@@ -171,7 +205,7 @@ pub(crate) fn prepare_edit_file(
         .map_err(|error| format!("failed to read {} as UTF-8: {error}", path.display()))?;
     let count = content.matches(old).count();
     if count == 0 {
-        return Err(format!("old_string not found in {}", path.display()));
+        return Err(explain_old_string_not_found(&path, content, old));
     }
     if count > 1 {
         return Err(render_match_locations(&path, root, content, old, count));
@@ -192,6 +226,9 @@ pub(crate) fn prepare_multi_edit(
     path_str: &str,
     edits: &[MultiEdit],
 ) -> Result<PreparedMutation, String> {
+    if edits.is_empty() {
+        return Err("multi_edit requires at least one edit".to_string());
+    }
     let path = canonicalize_mutation_path(root, path_str)?;
     let (expected, before) = capture_expected(&path)?;
     if matches!(expected, ExpectedFile::Missing) {
@@ -201,17 +238,26 @@ pub(crate) fn prepare_multi_edit(
         .map_err(|error| format!("failed to read {} as UTF-8: {error}", path.display()))?;
     let mut content = before_text.to_string();
     for (index, edit) in edits.iter().enumerate() {
+        if edit.old_string.is_empty() {
+            return Err(format!("edit[{index}]: old_string must not be empty"));
+        }
         if edit.replace_all {
             let count = content.matches(&edit.old_string).count();
             if count == 0 {
-                return Err(format!("edit[{index}]: old_string not found"));
+                return Err(format!(
+                    "edit[{index}]: {}",
+                    explain_old_string_not_found(&path, &content, &edit.old_string)
+                ));
             }
             check_replacement_size(content.len(), &edit.old_string, &edit.new_string, count)?;
             content = content.replace(&edit.old_string, &edit.new_string);
         } else {
             let count = content.matches(&edit.old_string).count();
             if count == 0 {
-                return Err(format!("edit[{index}]: old_string not found"));
+                return Err(format!(
+                    "edit[{index}]: {}",
+                    explain_old_string_not_found(&path, &content, &edit.old_string)
+                ));
             }
             if count > 1 {
                 return Err(format!(
@@ -250,6 +296,9 @@ fn apply_prepared_mutation_with_hook(
         .parent()
         .ok_or_else(|| format!("mutation path has no parent: {}", prepared.path.display()))?;
     validate_destination(root, prepared)?;
+    if !prepared.is_new_file() && prepared.before == prepared.after {
+        return Ok(());
+    }
     if ensure_parent_directories(root, prepared, parent)? {
         validate_destination(root, prepared)?;
     }
@@ -993,6 +1042,40 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("byte limit"), "{error}");
         assert_eq!(std::fs::metadata(&target)?.len(), 8192);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_edit_rejects_empty_and_edit_reports_mismatch_hints() -> std::io::Result<()> {
+        let temp = crate::sandbox::PrivateScratch::create().map_err(std::io::Error::other)?;
+        let root = temp.path.canonicalize()?;
+        let target = root.join("sample.rs");
+        std::fs::write(&target, "fn alpha() {\r\n    let x = 1;\r\n}\r\n")?;
+
+        let err = prepare_multi_edit(&root, "sample.rs", &[]).unwrap_err();
+        assert!(err.contains("at least one edit"), "{err}");
+
+        let err = prepare_multi_edit(
+            &root,
+            "sample.rs",
+            &[MultiEdit {
+                old_string: String::new(),
+                new_string: "X".into(),
+                replace_all: true,
+            }],
+        )
+        .unwrap_err();
+        assert!(err.contains("must not be empty"), "{err}");
+
+        let crlf_err =
+            prepare_edit_file(&root, "sample.rs", "fn alpha() {\n    let x = 1;\n}", "x")
+                .unwrap_err();
+        assert!(crlf_err.contains("old_string not found"), "{crlf_err}");
+        assert!(crlf_err.contains("line-ending mismatch"), "{crlf_err}");
+
+        let indent_err =
+            prepare_edit_file(&root, "sample.rs", "  let x = 1;\r\n  bad", "x").unwrap_err();
+        assert!(indent_err.contains("L2"), "{indent_err}");
         Ok(())
     }
 }

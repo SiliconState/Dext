@@ -33,60 +33,35 @@ pub(crate) struct CommandSpec {
 #[serde(default)]
 pub(crate) struct CodeLoopState {
     pub(crate) mutation_sequence: u64,
-    focused_verifications: u32,
-    full_verifications: u32,
-    recent_actions: Vec<String>,
 }
 
 impl CodeLoopState {
-    pub(crate) fn guard(&self, next: &str) -> Option<String> {
-        let start = self
-            .recent_actions
-            .iter()
-            .rposition(|action| action == "R")
-            .map_or(0, |index| index + 1);
-        let mut actions = self.recent_actions[start..]
-            .iter()
-            .rev()
-            .take(5)
-            .rev()
-            .cloned()
-            .collect::<Vec<_>>();
-        actions.push(next.to_string());
-        let alternating = actions.len() == 6
-            && actions
-                .windows(2)
-                .all(|pair| (pair[0] == "M") != (pair[1] == "M"));
-        alternating.then(|| {
-            "coding loop guard: three edit/verification cycles repeated without a strategy checkpoint. PIVOT REQUIRED — inspect the focused diff, consolidate the next edit batch, and change approach before running more mutations or verification.".to_string()
-        })
-    }
-
     pub(crate) fn note_mutation(&mut self) {
         self.mutation_sequence = self.mutation_sequence.saturating_add(1);
-        self.note("M");
     }
+}
 
-    pub(crate) fn note_verification(&mut self, scope: &str) {
-        if scope == "full" {
-            self.full_verifications = self.full_verifications.saturating_add(1);
-            self.note("F");
-        } else {
-            self.focused_verifications = self.focused_verifications.saturating_add(1);
-            self.note("V");
-        }
-    }
-
-    pub(crate) fn note_review(&mut self) {
-        self.note("R");
-    }
-
-    fn note(&mut self, action: &str) {
-        self.recent_actions.push(action.to_string());
-        if self.recent_actions.len() > 16 {
-            self.recent_actions.remove(0);
-        }
-    }
+pub(crate) fn repeated_unchanged_failure(
+    records: &[VerificationRecord],
+    spec: &CommandSpec,
+    fingerprint: &str,
+) -> bool {
+    let now = crate::unix_timestamp_secs();
+    records
+        .iter()
+        .rev()
+        .take(3)
+        .filter(|record| {
+            record.evidence_version == EVIDENCE_VERSION
+                && record.runtime_id == runtime_id()
+                && record.reusable
+                && record.workspace_fingerprint == fingerprint
+                && record.command_key == spec.key
+                && record.status == "failed"
+                && evidence_is_fresh(record.completed_at_secs, now)
+        })
+        .count()
+        == 3
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -756,6 +731,31 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn churn_requires_consecutive_failures_of_the_same_target_at_unchanged_bytes() {
+        let spec = classify("cargo test example_a").unwrap();
+        let other = classify("cargo test example_b").unwrap();
+        let record = VerificationRecord {
+            evidence_version: EVIDENCE_VERSION,
+            status: "failed".into(),
+            command_key: spec.key.clone(),
+            workspace_fingerprint: "original".into(),
+            ..Default::default()
+        };
+        let records = [record.clone(), record.clone(), record];
+        assert!(!repeated_unchanged_failure(
+            &records[..2],
+            &spec,
+            "original"
+        ));
+        assert!(repeated_unchanged_failure(&records, &spec, "original"));
+        assert!(!repeated_unchanged_failure(&records, &other, "original"));
+        assert!(!repeated_unchanged_failure(&records, &spec, "changed"));
+        let mut records = records;
+        records[2].status = "passed".into();
+        assert!(!repeated_unchanged_failure(&records, &spec, "original"));
     }
 
     #[test]

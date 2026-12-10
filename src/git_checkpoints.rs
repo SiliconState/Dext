@@ -1718,7 +1718,9 @@ pub(crate) fn create_checkpoint_in_repo(
                 let Some(relative) = resolve_user_repo_path(root, git_root, path) else {
                     continue;
                 };
-                if path_has_prior_state(&git_root.join(relative))? {
+                if path_has_prior_state(&git_root.join(&relative))?
+                    || is_tracked(git_root, &relative)?
+                {
                     return Err(
                         "repository has no initial commit; commit the existing target before mutating it"
                             .to_string(),
@@ -4291,28 +4293,17 @@ pub(crate) fn is_partial_untracked_recovery_error(error: &str) -> bool {
 pub(crate) fn checkpoint_failure_blocks_tool(name: &str) -> bool {
     matches!(
         name,
-        "bash"
-            | "awk"
-            | "csvkit"
-            | "write_file"
-            | "edit_file"
-            | "multi_edit"
-            | "todo_write"
-            | "git_commit"
+        "bash" | "awk" | "csvkit" | "write_file" | "edit_file" | "multi_edit" | "git_commit"
     )
 }
 
 /// Determine if a tool needs a checkpoint based on command risk.
 pub(crate) fn tool_needs_checkpoint(name: &str, input: &serde_json::Value) -> bool {
-    let always = [
-        "write_file",
-        "edit_file",
-        "multi_edit",
-        "todo_write",
-        "git_commit",
-    ];
-    if always.contains(&name) {
-        return true;
+    match name {
+        "write_file" | "edit_file" | "multi_edit" | "git_commit" => return true,
+        // Session state and requests admitted as read-only have no local Git state to restore.
+        "todo_write" => return false,
+        _ => {}
     }
     // Arbitrary command tools need a checkpoint when they can write. Other
     // non-read tools keep the existing checkpoint policy without broad

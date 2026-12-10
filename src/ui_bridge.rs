@@ -253,10 +253,12 @@ impl UiBridge {
                 .is_ok_and(|capabilities| capabilities.supports(method))
     }
 
-    pub(crate) fn begin(&self, id: &str) -> Result<(), String> {
+    pub(crate) fn begin(&mut self, id: &str) -> Result<(), String> {
         if !self.ready.load(Ordering::SeqCst) {
             return Err("the host input bridge is not ready".to_string());
         }
+        // Drain any stale reply buffered right as a previous request timed out or cancelled.
+        while self.rx.try_recv().is_ok() {}
         self.pending.begin(id.to_string())
     }
 
