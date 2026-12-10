@@ -166,18 +166,14 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
-    {
+    let has_execute_permission = {
         use std::os::unix::fs::PermissionsExt as _;
         meta.permissions().mode() & 0o111 != 0
-    }
+    };
     #[cfg(not(unix))]
-    {
-        true
-    }
+    let has_execute_permission = true;
+    meta.is_file() && has_execute_permission
 }
 
 fn random_hex_token(byte_len: usize) -> Result<String> {
