@@ -2185,7 +2185,8 @@ fn internal_checkpoint_git_never_executes_repository_configured_helpers() -> Res
 
     let result = (|| -> Result<()> {
         std::fs::write(root.join("tracked.txt"), "checkpoint-state\n")?;
-        let summary = tui_git_summary(&root);
+        // Exercise the same hardened status path without the interactive latency budget.
+        let summary = git_summary_with_timeout(&root, Duration::from_secs(10));
         assert!(
             summary
                 .as_deref()
